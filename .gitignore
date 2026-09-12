@@ -1,0 +1,14 @@
+# Python
+__pycache__/
+*.py[cod]
+.mypy_cache/
+.venv/
+
+# JS
+node_modules/
+addons/connect/*/web/dist/
+
+# Scratch / reports
+/.playwright-mcp/
+/test-results/
+/playwright-report/

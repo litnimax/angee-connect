@@ -1,0 +1,144 @@
+# connect.twilio — Twilio provider
+
+Clean-room functional port of the Odoo `connect_twilio` module onto Angee,
+composing `connect.base` (call ledger + seams) and the Angee substrate
+(`integrate` for the account/credentials, `messaging` for SMS/WhatsApp,
+`jobs` for background work). All licensing is dropped.
+
+## Addon identity
+
+- Addon `connect.twilio`, Django label `twilio`.
+- `depends_on = ["connect.base", "angee.integrate", "angee.messaging",
+  "angee.parties"]`; `dependencies = ["twilio>=9"]` (official SDK — REST
+  client, TwiML builders, webhook `RequestValidator`; the vendor-SDK
+  precedent is `slack-sdk`).
+
+## The account — `twilio.TwilioAccount`
+
+The Odoo source kept Twilio credentials on the settings singleton; the Angee
+owner for a vendor connection is `integrate.Integration`. `TwilioAccount` is
+an MTI child (`extends = "integrate.Integration"`, `runtime = True`)
+composing `integrate.Bridge`:
+
+- Credential: `integrate.Credential` kind `basic_auth`
+  (username = Account SID, password = Auth Token; Fernet at rest). The
+  connect flow probes the API outside the transaction, then creates the
+  credential + account atomically (`create_twilio_account` mutation, the
+  Slack/IMAP connect-flow shape).
+- Config (`Bridge.config`, validated by the backend's pydantic
+  `config_model`): `region` (`us1`/`ie1`/`au1`), `edge`, `auto_sync`,
+  `verify_requests` (signature validation switch, default on),
+  `webhook_base_url` (the public URL Twilio calls back on).
+- `backend_class` — `ImplClassField` over
+  `CONNECT_TWILIO_BACKEND_CLASSES` (single `twilio` key; the registry shape
+  keeps the impl swappable in tests).
+- `Bridge.sync()` reconciles Twilio state in order: applications → numbers →
+  outgoing caller IDs (→ SIP domains, WhatsApp senders in later stages),
+  driven by the poll scheduler or the console verb.
+- Inbound webhooks ride the `Bridge.verify_webhook` / `dispatch_inbound`
+  seam: the addon's `urls.py` views resolve the account, verify the
+  `X-Twilio-Signature` (validator over the **form body only** — the source's
+  hard-won rule about query-string double-counting survives as a test), and
+  dispatch to the owning model verb.
+
+REBAC: `twilio/twilioaccount` derives everything from its integration parent
+(the `messaging/channel` four-line pattern); the configuration models below
+gate on the account's read/write plus const admin.
+
+## Configuration models (owned here, per ADR-031 in the source)
+
+| Model | Purpose | Key facts |
+|---|---|---|
+| `twilio.Number` | Inbound DID | `phone_number`, `friendly_name`, `external_id` (SID), destination (`StateField` `user`/`callflow`/`twiml` + matching FK), `is_ignored`; computed webhook URLs pushed to Twilio on save/sync; `route_call()` renders the destination's TwiML |
+| `twilio.Extension` | Internal extension plan | `number` (unique per account), destination FK trio (`VoiceUser` / `Callflow` / `TwimlApp`); `render()` delegates to the destination |
+| `twilio.Callflow` + `twilio.CallflowChoice` | IVR | prompt/say fields, `language`/`voice`, gather config (input type, timeout, digits, hints), choices (digits/speech → extension), `ring_users`, voicemail fallback; `render()` emits `<Gather>`/`<Say>`/`<Dial>`; `gather_action()` routes DTMF/speech input |
+| `twilio.OutgoingCallerId` | Outbound caller IDs | `number` (E.164, unique), `kind` (`verified_callerid` / `owned_number`), `status`, `is_default` (single default; verified-only for caller-id kind), Twilio validation flow (US1 only) + status webhook; sync covers both Twilio lists |
+| `twilio.TwimlApp` | Twilio Application | `external_id`, name, raw TwiML (Django-template-rendered). The source's `twipy` (exec of stored Python) is **dropped deliberately** — arbitrary server-side exec is not a portable contract; `model_method` routing becomes ordinary view dispatch |
+| `twilio.SipDomain` | SIP domain + credential list | staged after the core flows: domain/credential CRUD against Twilio, `route_call()` for SIP/client/WhatsApp inbound |
+| `twilio.UserCallflowStep` (+ per-call walk state) | Ring order per user | `voice_user`, `priority`, `kind` (`client`/`sip`/`voicemail`); the `<Dial action>` walk carries already-dialed steps in the action URL before the ledger call exists, then folds them into per-call rows |
+
+`VoiceUser` gains Twilio fields through an `extends = "connect.VoiceUser"`
+donor: `twilio_extension` (FK), `twilio_extension_number` (denormalized),
+`twilio_caller_id` (FK OutgoingCallerId), SIP/web-phone toggles
+(`sip_enabled`, `client_enabled`, priorities, ring timeouts), `username`,
+`domain` (FK SipDomain), `whatsapp_sender` (staged). The caller-ID fallback
+chain (extension → own caller ID → default caller ID → client identity —
+never empty) is a `VoiceUser` donor method.
+
+## Voice flows
+
+- **Inbound DID**: Twilio `POST /twilio/voice/<account>` → signature check →
+  ledger (`LegEvent` from the mapped params → `record_event` /
+  `record_leg_event`) → `Number.route_call()` → destination TwiML.
+- **Status callbacks**: `POST /twilio/status/<account>` → map params
+  (`CallSid`→`external_id`, `whatsapp:` detection and stripping, the
+  `+<exten>` un-prefixing) → the two core verbs; error codes recorded, with
+  the source's ignore-list preserved.
+- **User dial walk**: `VoiceUser.render()` equivalent on the donor — greeting,
+  next `UserCallflowStep` by priority, `<Dial>` with `action` callback;
+  advance only on busy/no-answer/failed, stop on answered/terminal parent.
+- **Click-to-call**: `TwilioBackend.originate` — resolves destination
+  (extension vs external), builds TwiML (`<Dial><Number>` with status
+  callbacks, record flags from `record_calls`), `client.calls.create(...)`,
+  and pre-creates the outbound-api leg with the facts only the originator
+  knows (`call_type`, real destination) — the core's overwrite guards keep
+  later webhooks from clobbering them. WhatsApp calling keeps the source's
+  asymmetry: the `whatsapp:` identity goes inside the TwiML, never on the
+  outer leg's caller ID.
+- **Recordings**: `POST /twilio/recording-status/<account>` → API fetch for
+  media details → `Recording.objects.register(...)`; voicemail callback
+  writes the call's voicemail fields. Runtime recording control implements
+  the core backend hooks over the Recordings API (live statuses
+  `in-progress`/`processing`/`paused`; parent-leg walk for callflow-recorded
+  calls).
+
+## Messaging (SMS / WhatsApp)
+
+No message models here. The addon contributes
+`TwilioMessagingChannelBackend(ChannelBackend)` registered as
+`ANGEE_CHANNEL_BACKEND_CLASSES.twilio`:
+
+- A messaging `Channel` row (kind `twilio`) is connected per sending number
+  (config: `from_number`, WhatsApp on/off), reusing the account's credential.
+- **Outbound**: `Message.deliver()` → `backend.deliver(message)` →
+  `client.messages.create(...)` (WhatsApp first when the thread is WhatsApp,
+  the `whatsapp:` prefix convention preserved).
+- **Inbound**: `POST /twilio/sms/<account>` → signature check → map to
+  `ParsedMessage` (platform `phone`/`whatsapp`, media as `MediaItem`s) →
+  `Message.objects.ingest([...], channel=...)`. Thread resolution, partner
+  handles and chatter are all owned by `messaging`/`parties`.
+- **Status**: `POST /twilio/sms-status/<account>` updates the delivered
+  message's status through the messaging owner.
+
+WhatsApp senders and content templates (Twilio Content API) are a staged
+follow-up on the same account row; they extend the messaging channel config,
+not a parallel composer.
+
+## Webhooks — `urls.py`
+
+Mounted by the framework's URL aggregator (addons contribute `urlpatterns`):
+
+| Route | Handler |
+|---|---|
+| `twilio/voice/<account_sqid>` | inbound call routing (number/domain) |
+| `twilio/status/<account_sqid>` | call status callbacks |
+| `twilio/dial-action/<leg_context>` | `<Dial action>` walk callback |
+| `twilio/gather/<callflow_sqid>` | IVR gather results |
+| `twilio/recording-status/<account_sqid>` | recording completed |
+| `twilio/vm-status/<account_sqid>` | voicemail recording |
+| `twilio/sms/<account_sqid>` | inbound SMS/WhatsApp |
+| `twilio/sms-status/<account_sqid>` | delivery status |
+| `twilio/callerid-status/<account_sqid>` | caller-ID validation result |
+
+Views are thin: resolve account, `verify_webhook` (RequestValidator over the
+POST form body + the account's public URL), then dispatch to the model verb;
+TwiML responses come back as `text/xml`. All handler work runs elevated in
+manager verbs with `system_context`.
+
+## Deferred (spec'd, not in the first cut)
+
+- Softphone web fragment (Twilio Voice JS SDK device, JWT via API key/secret,
+  keypad/tabs) — a follow-up web package composing the console slots.
+- SIP domain CRUD against Twilio + SIP credential lifecycle per user.
+- WhatsApp senders, content templates, WhatsApp voice calling.
+- Call price fetching, transfer verbs, `twipy` (dropped, not deferred).

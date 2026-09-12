@@ -1,0 +1,28 @@
+{
+  "compilerOptions": {
+    // connect.* web fragments typecheck against the composed stack's generated
+    // documents. This repository is a set of addons consumed as a workspace slot
+    // at <stack>/workspaces/<ws>/angee-connect, so the stack's runtime/gql is
+    // five levels above this file (addons/connect/). Mirrors the framework's
+    // addons/angee/tsconfig.base.json contract.
+    "paths": {
+      "@angee/gql/*": ["../../../../../runtime/gql/*"]
+    },
+    "target": "ES2022",
+    "lib": ["ES2023", "DOM", "DOM.Iterable"],
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "jsx": "react-jsx",
+    "strict": true,
+    "noUnusedLocals": true,
+    "noUncheckedIndexedAccess": true,
+    "noImplicitOverride": true,
+    "verbatimModuleSyntax": true,
+    "isolatedModules": true,
+    "allowImportingTsExtensions": true,
+    "resolveJsonModule": true,
+    "skipLibCheck": true,
+    "noEmit": true,
+    "types": []
+  }
+}
