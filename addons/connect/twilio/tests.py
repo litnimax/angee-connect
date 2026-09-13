@@ -287,6 +287,18 @@ class VoiceWebhookTests(TwilioTestCase):
             self.assertEqual(recording.media_url, "https://api.twilio.com/RE1.wav")
             self.assertIsNotNone(recording.call_id)
 
+    def test_recording_webhook_retry_is_idempotent(self) -> None:
+        """A retried recording callback never mints a second row."""
+
+        for _ in range(2):
+            self._post(
+                f"/twilio/recording-status/{self.account.sqid}",
+                {"RecordingSid": "REdup", "CallSid": "CAdup", "RecordingStatus": "completed"},
+            )
+        with system_context(reason="twilio tests read"):
+            count = apps.get_model("connect", "Recording")._base_manager.filter(external_id="REdup").count()
+        self.assertEqual(count, 1)
+
     def test_signature_validation_rejects_a_forged_request(self) -> None:
         """With verification on, an unsigned webhook is refused."""
 
@@ -366,8 +378,10 @@ class MessagingTests(TwilioTestCase):
             self.assertEqual(message.thread.metadata.get("peer"), "+15551234567")
             self.assertEqual(str(message.platform), "phone")
 
-    def test_deliver_sends_through_the_account_number(self) -> None:
-        """Outbound delivery calls the vendor API with the channel's number."""
+    def test_deliver_through_the_pipeline_records_sent(self) -> None:
+        """The real delivery owner lands ``sent`` — the claim id is never rewritten."""
+
+        from angee.messaging.delivery import run_message_delivery
 
         channel = create_twilio_messaging_channel(
             self.admin, account=self.account, name="SMS", from_number="+15550001111"
@@ -391,11 +405,17 @@ class MessagingTests(TwilioTestCase):
                 platform="phone",
                 direction="outbound",
                 status="queued",
+                external_id="angee-out-1",
                 preview="pong",
             )
-            delivered = channel.backend.deliver(outbound)
-        self.assertTrue(delivered)
+        run_message_delivery(outbound._meta.label_lower, outbound.pk, "angee-out-1")
         sent = FakeClient.created[-1]
         self.assertEqual(sent["to"], "+15551234567")
         self.assertEqual(sent["from_"], "+15550001111")
         self.assertEqual(sent["body"], "pong")
+        with system_context(reason="twilio tests read"):
+            outbound.refresh_from_db()
+        self.assertEqual(str(outbound.status), "sent")
+        # The Angee-owned claim id survives; the vendor SID lands in metadata.
+        self.assertEqual(outbound.external_id, "angee-out-1")
+        self.assertTrue(str(outbound.metadata.get("twilio_sid", "")).startswith("SM"))

@@ -114,14 +114,18 @@ class TwilioAccountBackend(BridgeImpl):
         return bool(validator.validate(url, request.POST.dict(), signature))
 
     def webhook_url(self, path: str) -> str:
-        """Return the public callback URL Twilio should call for ``path``."""
+        """Return the public callback URL Twilio should call for ``path``.
+
+        ``path`` is a root-relative URL from ``reverse()`` — the URLconf owns
+        the route layout; this method owns only the public base.
+        """
 
         config = self.config()
         if not config.webhook_base_url:
             raise ValidationError(
                 "Set webhook_base_url on the Twilio account before publishing webhook URLs."
             )
-        return urljoin(config.webhook_base_url, path)
+        return config.webhook_base_url.rstrip("/") + "/" + path.lstrip("/")
 
     def media_auth(self, media_url: str) -> tuple[str, str] | None:
         """Return HTTP Basic credentials for the account's own media host only."""
@@ -169,18 +173,25 @@ class TwilioTelephonyBackend(TelephonyBackend):
         )
 
     @classmethod
-    def media_auth(cls, media_url: str) -> tuple[str, str] | None:
-        """Answer for Twilio-hosted media through any connected account."""
+    def media_auth(cls, media_url: str, *, account: models.Model | None = None) -> tuple[str, str] | None:
+        """Answer for Twilio-hosted media through the owning account.
 
-        host = urlparse(media_url).hostname or ""
-        if not host.endswith(TWILIO_MEDIA_HOST_SUFFIX):
-            return None
+        ``account`` is the recording's own provider account (the ledger row
+        knows it); without one — an account-less recording — the sole
+        connected account answers, and several accounts answer nothing rather
+        than guess. Host scoping stays with the account backend.
+        """
+
         account_model = apps.get_model("twilio", "TwilioAccount")
         with system_context(reason="connect.twilio.media_auth"):
-            account = account_model._base_manager.order_by("pk").first()
-        if account is None:
-            return None
-        return account.backend.media_auth(media_url)
+            if account is not None:
+                twilio_account = account_model._base_manager.filter(pk=account.pk).first()
+            else:
+                accounts = list(account_model._base_manager.order_by("pk")[:2])
+                twilio_account = accounts[0] if len(accounts) == 1 else None
+            if twilio_account is None:
+                return None
+            return twilio_account.backend.media_auth(media_url)
 
     @classmethod
     def user_for_uri(cls, uri: str) -> models.Model | None:
@@ -238,7 +249,13 @@ class TwilioMessagingBackend(ChannelBackend):
         return []
 
     def deliver(self, message: Any) -> bool:
-        """Send one outbound message through the Twilio Messages API."""
+        """Send one outbound message through the Twilio Messages API.
+
+        The delivery owner claims and records by the message's Angee-owned
+        ``external_id``, so this backend must never rewrite it; the vendor SID
+        lands in ``metadata["twilio_sid"]`` and the status webhook matches on
+        that fact.
+        """
 
         config = TwilioMessagingConfig.model_validate(self.bridge.config or {})
         if not config.from_number:
@@ -252,7 +269,7 @@ class TwilioMessagingBackend(ChannelBackend):
         recipient = str(message.metadata.get("recipient", "") or "") or thread_peer
         if not recipient:
             return False
-        body = str(message.preview or "")
+        body = self._outbound_text(message)
         prefix = "whatsapp:" if config.whatsapp else ""
         credential = self.bridge.credential
         material = credential.handler.reveal(credential)
@@ -264,6 +281,25 @@ class TwilioMessagingBackend(ChannelBackend):
         )
         if getattr(result, "error_code", None):
             return False
-        message.external_id = str(result.sid)
-        message.save(update_fields=["external_id", "updated_at"])
+        message.metadata = {**(message.metadata or {}), "twilio_sid": str(result.sid)}
+        message.save(update_fields=["metadata", "updated_at"])
         return True
+
+    @staticmethod
+    def _outbound_text(message: Any) -> str:
+        """Render the outbound text from the message's canonical body parts.
+
+        ``preview`` is a truncated denormalization; the Part/Fragment tree owns
+        the body (the email backend's rendering precedent). Falls back to the
+        preview only when the message carries no text parts.
+        """
+
+        part_model = message._meta.apps.get_model("messaging", "Part")
+        texts = [
+            str(part.fragment.text)
+            for part in part_model.objects.reading_order_for_message(message)
+            if part.role not in (part_model.PartRole.TITLE, part_model.PartRole.HEADER)
+            and part.fragment_id is not None
+            and part.type.casefold() != "text/html"
+        ]
+        return "\n\n".join(texts) or str(message.preview or "")

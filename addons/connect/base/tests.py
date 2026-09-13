@@ -358,9 +358,8 @@ class RecordingMediaProxyTests(TestCase):
         agent = _voice_user("agent-media")
         outsider = _user("outsider-media")
         recording = self._recording_for(agent)
-        fake_response = mock.Mock(status_code=200, content=b"RIFFaudio", headers={"content-type": "audio/wav"})
         with mock.patch("connect.base.views.HttpClient") as client_class:
-            client_class.return_value.get.return_value = fake_response
+            client_class.return_value.download_capped.return_value = b"RIFFaudio"
             with system_context(reason="connect tests login"):
                 # force_login's last_login save is a REBAC-guarded write.
                 self.client.force_login(agent.user, backend="angee.iam.auth.ModelBackend")

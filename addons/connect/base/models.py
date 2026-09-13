@@ -23,7 +23,7 @@ from typing import Any
 from connect.base.backends import LegEvent, TelephonyBackend
 from django.conf import settings
 from django.core.exceptions import ValidationError
-from django.db import models, transaction
+from django.db import IntegrityError, models, transaction
 from rebac import RelationshipTuple, system_context, to_object_ref, write_relationships
 from rebac.actors import to_subject_ref
 
@@ -246,6 +246,11 @@ class CallManager(AngeeManager.from_queryset(CallQuerySet)):  # type: ignore[mis
 
         with system_context(reason="connect.call.record_leg_event"), transaction.atomic():
             call = self._resolve_call(leg)
+            # Re-read the assembly target under a backend-gated row lock:
+            # concurrent leg callbacks (a parent and its <Dial> child ending
+            # together is the normal end-of-call shape) must serialize here or
+            # the last writer wins and the terminal note logs twice.
+            call = self.model.system_queryset(lock=("self",)).get(pk=call.pk)
             legs = list(call.legs.order_by("pk"))
             if leg.pk not in {row.pk for row in legs}:
                 legs.append(leg)
@@ -262,6 +267,10 @@ class CallManager(AngeeManager.from_queryset(CallQuerySet)):  # type: ignore[mis
                 answered = first.called_voice_user
                 if answered is not None:
                     call.answered_voice_user = answered
+            if call.caller_voice_user_id is None:
+                # Backfill: a webhook-first race can create the call before the
+                # originator's leg event carries its voice-user hint.
+                call.caller_voice_user_id = first.caller_voice_user_id
             if call.partner_id is None:
                 partner_id = next((row.partner_id for row in legs if row.partner_id), None)
                 call.partner_id = partner_id
@@ -500,9 +509,19 @@ class CallLegManager(AngeeManager.from_queryset(CallLegQuerySet)):  # type: igno
         if not event.external_id:
             raise ValidationError("A leg event requires the provider's external_id.")
         with system_context(reason="connect.callleg.record_event"), transaction.atomic():
-            leg = self.filter(account=account, external_id=event.external_id).first()
+            leg = self.filter(account=account, external_id=event.external_id).lock_if_supported().first()
             if leg is None:
-                return self._create_from_event(account, event)
+                try:
+                    with transaction.atomic():
+                        return self._create_from_event(account, event)
+                except IntegrityError:
+                    # A concurrent webhook won the insert between the read and
+                    # this create (Twilio fires initiated/ringing near
+                    # simultaneously and retries aggressively); fall through to
+                    # the update path against the winner's row.
+                    leg = self.filter(account=account, external_id=event.external_id).lock_if_supported().first()
+                    if leg is None:
+                        raise
             return self._update_from_event(leg, event)
 
     def _create_from_event(self, account: models.Model | None, event: LegEvent) -> models.Model:
@@ -539,6 +558,17 @@ class CallLegManager(AngeeManager.from_queryset(CallLegQuerySet)):  # type: igno
     def _update_from_event(self, leg: models.Model, event: LegEvent) -> models.Model:
         """Apply a later event to an existing leg, honoring the overwrite guards."""
 
+        voice_user_model = self.model._meta.apps.get_model("connect", "VoiceUser")
+        if event.caller_voice_user_id is not None and leg.caller_voice_user_id is None:
+            # A webhook-first race can create the leg before the originator's
+            # own event carries its resolved endpoints; the hints still apply.
+            leg.caller_voice_user = voice_user_model._base_manager.filter(
+                pk=event.caller_voice_user_id
+            ).first()
+        if event.called_voice_user_id is not None and leg.called_voice_user_id is None:
+            leg.called_voice_user = voice_user_model._base_manager.filter(
+                pk=event.called_voice_user_id
+            ).first()
         if event.status:
             leg.status = event.status
         if event.duration is not None:
@@ -795,6 +825,24 @@ class RecordingManager(AngeeManager.from_queryset(RecordingQuerySet)):  # type: 
 
         pending = str(getattr(settings, "CONNECT_TRANSCRIPTION_BACKEND", "none")) != "none"
         with system_context(reason="connect.recording.register"), transaction.atomic():
+            source = str(values.get("source", "") or "")
+            external_id = str(values.get("external_id", "") or "")
+            if external_id:
+                # Provider webhooks retry; a repeated callback must never mint
+                # a second row (and a second paid transcription).
+                existing = (
+                    self.filter(source=source, external_id=external_id).lock_if_supported().first()
+                )
+                if existing is not None:
+                    updatable = {"media_url", "duration", "status", "started_at", "call", "leg"}
+                    changed = []
+                    for field_name, value in values.items():
+                        if field_name in updatable and value and getattr(existing, field_name) != value:
+                            setattr(existing, field_name, value)
+                            changed.append(field_name)
+                    if changed:
+                        existing.save(update_fields=[*changed, "updated_at"])
+                    return existing
             recording = self.model(transcription_pending=pending, **values)
             recording.save()
         return recording
@@ -838,7 +886,10 @@ class Recording(SqidMixin, AuditMixin, AngeeModel):
     duration = models.PositiveIntegerField(default=0)
     started_at = models.DateTimeField(null=True, blank=True)
     status = models.CharField(max_length=64, blank=True, default="")
+    """Provider-reported processing status — deliberately vendor-opaque: unlike
+    call statuses, nothing here branches on it."""
     source = models.CharField(max_length=64, blank=True, default="")
+    """The provider key that registered this recording (scopes ``external_id``)."""
     transcript = models.TextField(blank=True, default="")
     summary = models.TextField(blank=True, default="")
     transcription_pending = models.BooleanField(default=False)
@@ -853,6 +904,15 @@ class Recording(SqidMixin, AuditMixin, AngeeModel):
         ordering = ("-created_at", "sqid")
         rebac_resource_type = "connect/recording"
         rebac_id_attr = "sqid"
+        constraints = (
+            # One row per provider recording; blank ids (manually attached
+            # audio) stay unconstrained.
+            models.UniqueConstraint(
+                fields=("source", "external_id"),
+                condition=~models.Q(external_id=""),
+                name="%(app_label)s_%(class)s_uniq_source_external_id",
+            ),
+        )
 
     def __str__(self) -> str:
         """Return a readable recording label for Django displays."""

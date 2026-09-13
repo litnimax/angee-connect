@@ -20,7 +20,7 @@ recording analysis (``CONNECT_TRANSCRIPTION_BACKEND`` selects the key).
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ClassVar
 
 from django.core.exceptions import ValidationError
@@ -56,8 +56,6 @@ class LegEvent:
     parent_external_id: str = ""
     caller_voice_user_id: int | None = None
     called_voice_user_id: int | None = None
-    metadata: dict[str, Any] = field(default_factory=dict)
-    """Provider-owned extras recorded for diagnostics, never interpreted here."""
 
 
 class TelephonyBackend(ImplBase):
@@ -105,16 +103,17 @@ class TelephonyBackend(ImplBase):
         raise NotImplementedError(f"{type(self).__name__} must implement originate().")
 
     @classmethod
-    def media_auth(cls, media_url: str) -> tuple[str, str] | None:
+    def media_auth(cls, media_url: str, *, account: models.Model | None = None) -> tuple[str, str] | None:
         """Return ``(username, password)`` for fetching provider-hosted media.
 
-        The recording media proxy asks each backend; ``None`` means this
+        The recording media proxy asks each backend, passing the recording's
+        own provider ``account`` when the ledger knows it; ``None`` means this
         provider does not authenticate that URL. Providers must scope the
         answer to their own media hosts so third-party storage URLs never
         receive vendor credentials.
         """
 
-        del media_url
+        del media_url, account
         return None
 
     @classmethod

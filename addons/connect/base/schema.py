@@ -24,6 +24,7 @@ from angee.graphql.relations import actor_scoped_to_one
 from angee.graphql.subscriptions import changes
 from angee.iam.permissions import session_user
 from angee.iam.schema import UserType
+from angee.integrate.errors import IntegrationError
 from angee.parties.schema import PartyType
 
 Call = apps.get_model("connect", "Call")
@@ -180,7 +181,7 @@ class ConnectActionMutation:
     """Authored telephony verbs dispatching to the user's selected provider."""
 
     @strawberry.mutation
-    @action_guard("Could not place the call.")
+    @action_guard("Could not place the call.", errors=(IntegrationError,))
     def originate_call(self, info: strawberry.Info, number: str, whatsapp: bool = False) -> ActionResult:
         """Click-to-call ``number`` as the session user's voice profile.
 
@@ -196,7 +197,7 @@ class ConnectActionMutation:
         return ActionResult(ok=True, message="Calling…")
 
     @strawberry.mutation
-    @action_guard("Could not redial the call.")
+    @action_guard("Could not redial the call.", errors=(IntegrationError,))
     def redial(self, info: strawberry.Info, id: strawberry.ID) -> ActionResult:
         """Re-dial a call's external number after the row-scoped write preflight."""
 

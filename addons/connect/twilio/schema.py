@@ -9,12 +9,15 @@ service.
 
 from __future__ import annotations
 
+import logging
 from typing import Any, cast
 
 import strawberry
 import strawberry_django
+from connect.base.schema import VoiceUserType
 from connect.twilio.connect import create_twilio_account, create_twilio_messaging_channel
 from django.apps import apps
+from django.utils import timezone
 from strawberry import auto
 
 from angee.graphql.actions import ActionResult, action_guard, authorized_action_target
@@ -22,6 +25,9 @@ from angee.graphql.data import hasura_model_resource
 from angee.graphql.node import AngeeNode
 from angee.graphql.relations import actor_scoped_to_one
 from angee.iam.permissions import ADMIN_PERMISSION_CLASSES, session_user
+from angee.integrate.errors import IntegrationError
+
+logger = logging.getLogger(__name__)
 
 TwilioAccount = apps.get_model("twilio", "TwilioAccount")
 Number = apps.get_model("twilio", "Number")
@@ -59,6 +65,8 @@ class TwilioNumberType(AngeeNode):
     updated_at: auto
 
     account: TwilioAccountType | None = actor_scoped_to_one("account")
+    voice_user: VoiceUserType | None = actor_scoped_to_one("voice_user")
+    callflow: "TwilioCallflowType | None" = actor_scoped_to_one("callflow")
 
 
 @strawberry_django.type(Extension)
@@ -71,6 +79,8 @@ class TwilioExtensionType(AngeeNode):
     updated_at: auto
 
     account: TwilioAccountType | None = actor_scoped_to_one("account")
+    voice_user: VoiceUserType | None = actor_scoped_to_one("voice_user")
+    callflow: "TwilioCallflowType | None" = actor_scoped_to_one("callflow")
 
 
 @strawberry_django.type(Callflow)
@@ -247,14 +257,27 @@ class ConnectTwilioMutation:
     @strawberry.mutation
     @action_guard("Could not sync the Twilio account.")
     def sync_twilio_account(self, info: strawberry.Info, id: strawberry.ID) -> ActionResult:
-        """Reconcile numbers, caller IDs and SIP domains from Twilio."""
+        """Reconcile numbers, caller IDs and SIP domains from Twilio.
+
+        Routed through ``run_sync`` so the bridge telemetry
+        (``last_sync_*``/``sync_error``) records console syncs too. A vendor
+        failure is already projected onto the row by ``record_sync_error``;
+        the in-band result repeats only the operator-safe fact — raw SDK text
+        carries the Account SID and never crosses this boundary.
+        """
 
         account = authorized_action_target(info, TwilioAccount, id, "write")
-        landed = account.sync()
+        try:
+            landed = account.run_sync(now=timezone.now())
+        except IntegrationError as error:
+            return ActionResult(ok=False, message=error.public_message)
+        except Exception:  # noqa: BLE001 — logged by record_sync_error; no vendor text in band.
+            logger.exception("Twilio account sync failed for %s", account.pk)
+            return ActionResult(ok=False, message="Twilio sync failed; see the account's sync status.")
         return ActionResult(ok=True, message=f"Synced. {landed} new row(s).")
 
     @strawberry.mutation
-    @action_guard("Could not start the caller ID validation.")
+    @action_guard("Could not start the caller ID validation.", errors=(IntegrationError,))
     def validate_twilio_caller_id(self, info: strawberry.Info, id: strawberry.ID) -> ActionResult:
         """Start Twilio's phone verification for one caller ID."""
 

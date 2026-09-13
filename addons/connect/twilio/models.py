@@ -25,13 +25,15 @@ from connect.base.backends import LegEvent
 from connect.base.models import CallMedium, CallStatus
 from connect.twilio.backend import TwilioAccountBackend
 from django.core.exceptions import ValidationError
-from django.db import models
+from django.db import models, transaction
+from django.urls import reverse
 from rebac import system_context
 
 from angee.base.fields import StateField
 from angee.base.impl import ImplClassField
 from angee.base.mixins import AuditMixin, SqidMixin
 from angee.base.models import AngeeManager, AngeeModel, AngeeQuerySet
+from angee.integrate.errors import IntegrationError
 from angee.integrate.models import Bridge
 from twilio.twiml.voice_response import VoiceResponse
 
@@ -200,8 +202,10 @@ class TwilioAccount(Bridge):
             leg = (
                 apps_registry.get_model("connect", "CallLeg")
                 ._base_manager.filter(account=self, external_id=call_sid)
+                .select_related("call")
                 .first()
             )
+            call = leg.call if leg is not None else None
         media_url = ""
         duration = params.get("RecordingDuration")
         try:
@@ -211,7 +215,7 @@ class TwilioAccount(Bridge):
         except Exception:  # noqa: BLE001 — the webhook facts alone still make a valid row.
             pass
         return apps_registry.get_model("connect", "Recording").objects.register(
-            call=leg.call if leg is not None else None,
+            call=call,
             leg=leg,
             external_id=external_id,
             media_url=media_url,
@@ -271,19 +275,25 @@ class TwilioAccount(Bridge):
             # Routing renders read the whole plan (extensions, ring users),
             # not the calling agent's REBAC slice of it.
             twiml = self._destination_twiml(voice_user, destination, caller_id, whatsapp=whatsapp)
-        status_url = self.backend.webhook_url(f"twilio/status/{self.sqid}")
-        client = self.backend.client()
-        call = client.calls.create(
-            twiml=twiml,
-            to=agent_target,
-            from_=caller_id or destination,
-            status_callback=status_url,
-            status_callback_event=["initiated", "answered", "completed"],
-            record=record,
-            recording_channels="dual",
-            recording_status_callback=self.backend.webhook_url(f"twilio/recording-status/{self.sqid}"),
-            recording_status_callback_event=["completed"],
+        status_url = self.backend.webhook_url(reverse("twilio_status", kwargs={"account_sqid": self.sqid}))
+        recording_url = self.backend.webhook_url(
+            reverse("twilio_recording_status", kwargs={"account_sqid": self.sqid})
         )
+        client = self.backend.client()
+        try:
+            call = client.calls.create(
+                twiml=twiml,
+                to=agent_target,
+                from_=caller_id or destination,
+                status_callback=status_url,
+                status_callback_event=["initiated", "answered", "completed"],
+                record=record,
+                recording_channels="dual",
+                recording_status_callback=recording_url,
+                recording_status_callback_event=["completed"],
+            )
+        except Exception as error:  # noqa: BLE001 — vendor text (it carries the SID) stays out of band.
+            raise IntegrationError("Twilio refused to place the call.") from error
         apps_registry = self._meta.apps
         leg = apps_registry.get_model("connect", "CallLeg").objects.record_event(
             self,
@@ -316,7 +326,7 @@ class TwilioAccount(Bridge):
         """Build the far-end TwiML executed once the agent answers."""
 
         response = VoiceResponse()
-        status_url = self.backend.webhook_url(f"twilio/status/{self.sqid}")
+        status_url = self.backend.webhook_url(reverse("twilio_status", kwargs={"account_sqid": self.sqid}))
         if len(destination) <= MAX_EXTENSION_LENGTH:
             extension = (
                 self._meta.apps.get_model("twilio", "Extension")
@@ -497,12 +507,18 @@ class VoiceUserTwilio(models.Model):
         if kind == "voicemail":
             return self._twilio_render_voicemail(account, response)
         action = account.backend.webhook_url(
-            f"twilio/dial-action/{account.sqid}/{self.sqid}?step={step}"
+            reverse(
+                "twilio_dial_action",
+                kwargs={"account_sqid": account.sqid, "voice_user_sqid": self.sqid},
+            )
+            + f"?step={step}"
         )
         caller_id = self._twilio_incoming_caller_id(account, params)
-        status_url = account.backend.webhook_url(f"twilio/status/{account.sqid}")
+        status_url = account.backend.webhook_url(reverse("twilio_status", kwargs={"account_sqid": account.sqid}))
         record = "record-from-answer-dual" if self.record_calls else None
-        recording_url = account.backend.webhook_url(f"twilio/recording-status/{account.sqid}")
+        recording_url = account.backend.webhook_url(
+            reverse("twilio_recording_status", kwargs={"account_sqid": account.sqid})
+        )
         if kind == "sip":
             dial = response.dial(
                 timeout=int(self.twilio_sip_ring_timeout),
@@ -548,7 +564,9 @@ class VoiceUserTwilio(models.Model):
             max_length=120,
             finish_on_key="#",
             play_beep=True,
-            recording_status_callback=account.backend.webhook_url(f"twilio/vm-status/{account.sqid}"),
+            recording_status_callback=account.backend.webhook_url(
+                reverse("twilio_vm_status", kwargs={"account_sqid": account.sqid})
+            ),
         )
         response.hangup()
         return str(response)
@@ -589,6 +607,7 @@ class NumberManager(AngeeManager.from_queryset(NumberQuerySet)):  # type: ignore
 
         remote = {str(row.sid): row for row in client.incoming_phone_numbers.list()}
         landed = 0
+        kept: list[models.Model] = []
         with system_context(reason="connect.twilio.sync_numbers"):
             local = {str(row.external_id): row for row in self.filter(account=account)}
             for sid, row in remote.items():
@@ -605,12 +624,12 @@ class NumberManager(AngeeManager.from_queryset(NumberQuerySet)):  # type: ignore
                 elif number.friendly_name != str(row.friendly_name or ""):
                     number.friendly_name = str(row.friendly_name or "")
                     number.save(update_fields=["friendly_name", "updated_at"])
+                kept.append(number)
             for sid, number in local.items():
                 if sid not in remote:
                     number.delete()
-        for sid in remote:
-            number = self.model._base_manager.filter(account=account, external_id=sid).first()
-            if number is not None and not number.is_ignored:
+        for number in kept:
+            if not number.is_ignored:
                 number.push_to_twilio(client)
         return landed
 
@@ -685,9 +704,9 @@ class Number(SqidMixin, AuditMixin, AngeeModel):
             return
         client = client or backend.client()
         client.incoming_phone_numbers(self.external_id).update(
-            voice_url=backend.webhook_url(f"twilio/voice/{self.account.sqid}"),
-            status_callback=backend.webhook_url(f"twilio/status/{self.account.sqid}"),
-            sms_url=backend.webhook_url(f"twilio/sms/{self.account.sqid}"),
+            voice_url=backend.webhook_url(reverse("twilio_voice", kwargs={"account_sqid": self.account.sqid})),
+            status_callback=backend.webhook_url(reverse("twilio_status", kwargs={"account_sqid": self.account.sqid})),
+            sms_url=backend.webhook_url(reverse("twilio_sms", kwargs={"account_sqid": self.account.sqid})),
         )
 
     def route_call(self, params: Any) -> str:
@@ -760,10 +779,30 @@ class Extension(SqidMixin, AuditMixin, AngeeModel):
         return self.number
 
     def save(self, *args: Any, **kwargs: Any) -> None:
-        """Persist the extension and stamp the owning user's denormalized number."""
+        """Persist the extension, maintaining the owner's denormalized number.
 
+        The stamp must clear as well as set: a reassigned or re-pointed
+        extension otherwise leaves two users answering to one number and
+        ``get_by_extension`` resolving an arbitrary one. Cascade deletes run
+        through the ``post_delete`` receiver (``connect.twilio.signals``), not
+        this override.
+        """
+
+        prior_owner_id = None
+        if self.pk is not None:
+            prior = type(self)._base_manager.filter(pk=self.pk).first()
+            if prior is not None:
+                prior_owner_id = prior.voice_user_id
         super().save(*args, **kwargs)
-        if self.destination == self.ExtensionDestination.USER and self.voice_user_id is not None:
+        current_owner_id = (
+            self.voice_user_id if self.destination == self.ExtensionDestination.USER else None
+        )
+        voice_user_model = self._meta.apps.get_model("connect", "VoiceUser")
+        if prior_owner_id is not None and prior_owner_id != current_owner_id:
+            voice_user_model._base_manager.filter(
+                pk=prior_owner_id, twilio_extension_number=self.number
+            ).update(twilio_extension_number="")
+        if current_owner_id is not None:
             user = self.voice_user
             if user.twilio_extension_number != self.number:
                 user.twilio_extension_number = self.number
@@ -849,7 +888,7 @@ class Callflow(SqidMixin, AuditMixin, AngeeModel):
             _say(response, self.invalid_input_message, language=self.language, voice=self.voice)
         if self.gather_enabled:
             gather = response.gather(
-                action=self.account.backend.webhook_url(f"twilio/gather/{self.sqid}"),
+                action=self.account.backend.webhook_url(reverse("twilio_gather", kwargs={"callflow_sqid": self.sqid})),
                 method="POST",
                 timeout=int(self.gather_timeout),
                 num_digits=int(self.gather_digits),
@@ -861,7 +900,8 @@ class Callflow(SqidMixin, AuditMixin, AngeeModel):
                 gather.say(self.prompt_message, language=self.language or "en-US", voice=self.voice or "Woman")
         elif self.prompt_message:
             _say(response, self.prompt_message, language=self.language, voice=self.voice)
-        users = list(self.ring_users.filter(active=True)) if self.pk else []
+        # twilio_domain feeds every rendered endpoint URI; join it up front.
+        users = list(self.ring_users.filter(active=True).select_related("twilio_domain")) if self.pk else []
         if users:
             self._render_ring(response, users, params)
         elif not self.gather_enabled:
@@ -883,10 +923,16 @@ class Callflow(SqidMixin, AuditMixin, AngeeModel):
             caller_id=caller_id,
             record=record,
             recording_status_callback=(
-                self.account.backend.webhook_url(f"twilio/recording-status/{self.account.sqid}") if record else None
+                self.account.backend.webhook_url(
+                    reverse("twilio_recording_status", kwargs={"account_sqid": self.account.sqid})
+                )
+                if record
+                else None
             ),
         )
-        status_url = self.account.backend.webhook_url(f"twilio/status/{self.account.sqid}")
+        status_url = self.account.backend.webhook_url(
+            reverse("twilio_status", kwargs={"account_sqid": self.account.sqid})
+        )
         for user in users:
             for kind in user.twilio_dial_steps():
                 if kind == "sip":
@@ -904,7 +950,9 @@ class Callflow(SqidMixin, AuditMixin, AngeeModel):
             max_length=120,
             finish_on_key="#",
             play_beep=True,
-            recording_status_callback=self.account.backend.webhook_url(f"twilio/vm-status/{self.account.sqid}"),
+            recording_status_callback=self.account.backend.webhook_url(
+                reverse("twilio_vm_status", kwargs={"account_sqid": self.account.sqid})
+            ),
         )
         response.hangup()
 
@@ -914,12 +962,14 @@ class Callflow(SqidMixin, AuditMixin, AngeeModel):
         digits = str(params.get("Digits", "") or "")
         speech = str(params.get("SpeechResult", "") or "").strip().lower()
         with system_context(reason="connect.twilio.gather"):
+            # One bracket for the whole verb — the invalid-input re-render
+            # reads the ring users too, so it must stay self-contained.
             for choice in self.choices.select_related("extension").all():
                 if digits and choice.digits == digits:
                     return choice.extension.render(params)
                 if speech and choice.speech and choice.speech.strip().lower() in speech:
                     return choice.extension.render(params)
-        return self.render(params, invalid_input=True)
+            return self.render(params, invalid_input=True)
 
 
 class CallflowChoice(SqidMixin, AngeeModel):
@@ -1047,6 +1097,13 @@ class OutgoingCallerId(SqidMixin, AuditMixin, AngeeModel):
         rebac_id_attr = "sqid"
         constraints = (
             models.UniqueConstraint(fields=("account", "number"), name="%(app_label)s_%(class)s_uniq_callerid"),
+            # The database is the authority on "one default per account"; the
+            # save() demotion is the convenience, this is the guard.
+            models.UniqueConstraint(
+                fields=("account",),
+                condition=models.Q(is_default=True),
+                name="%(app_label)s_%(class)s_uniq_default",
+            ),
         )
 
     def __str__(self) -> str:
@@ -1065,13 +1122,18 @@ class OutgoingCallerId(SqidMixin, AuditMixin, AngeeModel):
             raise ValidationError({"is_default": "Only a validated caller ID can be the default."})
 
     def save(self, *args: Any, **kwargs: Any) -> None:
-        """Persist the row, keeping at most one default per account."""
+        """Persist the row, keeping at most one default per account.
 
-        super().save(*args, **kwargs)
-        if self.is_default:
-            type(self)._base_manager.filter(account=self.account, is_default=True).exclude(pk=self.pk).update(
-                is_default=False
-            )
+        Demotion runs first, in the same transaction, so the partial unique
+        default constraint never trips while moving the default between rows.
+        """
+
+        with transaction.atomic():
+            if self.is_default:
+                type(self)._base_manager.filter(account=self.account, is_default=True).exclude(
+                    pk=self.pk
+                ).update(is_default=False)
+            super().save(*args, **kwargs)
 
     def start_validation(self) -> str:
         """Ask Twilio to verify this external number; return the code to enter.
@@ -1083,11 +1145,17 @@ class OutgoingCallerId(SqidMixin, AuditMixin, AngeeModel):
         backend = self.account.backend
         if backend.config().region != "us1":
             raise ValidationError("Twilio validates outgoing caller IDs in the US1 region only.")
-        result = backend.client().validation_requests.create(
-            phone_number=self.number,
-            friendly_name=self.friendly_name,
-            status_callback=backend.webhook_url(f"twilio/callerid-status/{self.account.sqid}"),
+        callback = backend.webhook_url(
+            reverse("twilio_callerid_status", kwargs={"account_sqid": self.account.sqid})
         )
+        try:
+            result = backend.client().validation_requests.create(
+                phone_number=self.number,
+                friendly_name=self.friendly_name,
+                status_callback=callback,
+            )
+        except Exception as error:  # noqa: BLE001 — vendor text (it carries the SID) stays out of band.
+            raise IntegrationError("Twilio refused the caller ID validation request.") from error
         with system_context(reason="connect.twilio.callerid_validate"):
             self.validation_code = str(getattr(result, "validation_code", "") or "")
             self.save(update_fields=["validation_code", "updated_at"])
@@ -1209,7 +1277,9 @@ class SipDomain(SqidMixin, AuditMixin, AngeeModel):
             dial = response.dial(caller_id=caller_id or None)
             dial.number(
                 f"+{dialed.lstrip('+')}",
-                status_callback=self.account.backend.webhook_url(f"twilio/status/{self.account.sqid}"),
+                status_callback=self.account.backend.webhook_url(
+                    reverse("twilio_status", kwargs={"account_sqid": self.account.sqid})
+                ),
                 status_callback_event="initiated answered completed",
             )
             return str(response)

@@ -33,33 +33,41 @@ def recording_audio(request: HttpRequest, sqid: str) -> HttpResponse:
     if not request.user.is_authenticated:
         return HttpResponse(status=401)
     recording_model = apps.get_model("connect", "Recording")
-    recording = recording_model.objects.with_actor(request.user).filter(sqid=sqid).first()
+    recording = (
+        recording_model.objects.with_actor(request.user).filter(sqid=sqid).select_related("leg").first()
+    )
     if recording is None or not recording.media_url:
         return HttpResponseNotFound()
 
     headers: dict[str, str] = {}
+    account = recording.leg.account if recording.leg is not None else None
     voice_user_model = apps.get_model("connect", "VoiceUser")
     for backend_class in voice_user_model.telephony_backend_classes():
-        auth = backend_class.media_auth(recording.media_url)
+        auth = backend_class.media_auth(recording.media_url, account=account)
         if auth is not None:
             token = base64.b64encode(f"{auth[0]}:{auth[1]}".encode()).decode("ascii")
             headers["Authorization"] = f"Basic {token}"
             break
 
     try:
-        response = HttpClient().get(recording.media_url, headers=headers or None, follow_redirects=True)
+        # The streamed, budgeted read is owned by integrate's HttpClient; None
+        # means the upstream failed or overflowed the cap.
+        content = HttpClient().download_capped(
+            recording.media_url,
+            cap=_MEDIA_CAP_BYTES,
+            headers=headers or None,
+            follow_redirects=True,
+        )
     except Exception as error:  # noqa: BLE001 — upstream failures answer 502, never a raw 500.
         logger.warning("Recording %s media fetch failed: %s", recording.pk, error)
         return HttpResponse(status=502)
-    if response.status_code != 200:
+    if content is None:
         logger.warning(
-            "Recording %s media fetch answered %s (credentials sent: %s)",
+            "Recording %s media fetch failed or overflowed the cap (credentials sent: %s)",
             recording.pk,
-            response.status_code,
             bool(headers),
         )
         return HttpResponse(status=502)
-    content = response.content[:_MEDIA_CAP_BYTES]
-    proxied = HttpResponse(content, content_type=response.headers.get("content-type", "audio/wav"))
+    proxied = HttpResponse(content, content_type="audio/wav")
     proxied["Content-Disposition"] = f'inline; filename="{sqid}.wav"'
     return proxied

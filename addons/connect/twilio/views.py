@@ -196,7 +196,7 @@ def sms(request: HttpRequest, account_sqid: str) -> HttpResponse:
         parsed = parsed_message_from_sms(request.POST)
         if parsed is None:
             return HttpResponse(status=204)
-        channel = _channel_for_number(str(parsed.metadata.get("recipient", "") or ""))
+        channel = _channel_for_number(account, str(parsed.metadata.get("recipient", "") or ""))
         if channel is None:
             return HttpResponseNotFound("No Twilio messaging channel owns this number.")
         message_model = apps.get_model("messaging", "Message")
@@ -215,25 +215,39 @@ def sms_status(request: HttpRequest, account_sqid: str) -> HttpResponse:
     with system_context(reason=_REASON):
         if account is None or not account.verify_webhook(request):
             return HttpResponseForbidden()
-        external_id = str(request.POST.get("MessageSid", "") or "")
+        vendor_sid = str(request.POST.get("MessageSid", "") or "")
         wire_status = str(request.POST.get("MessageStatus", request.POST.get("SmsStatus", "")) or "")
-        if external_id and wire_status:
+        if vendor_sid and wire_status in ("failed", "undelivered"):
+            # The backend stamped the vendor SID into metadata at delivery;
+            # scoping to the verified account's credential keeps one account's
+            # webhook from touching another account's (or vendor's) messages.
             message_model = apps.get_model("messaging", "Message")
-            message = message_model._base_manager.filter(external_id=external_id).first()
-            if message is not None and wire_status in ("failed", "undelivered"):
+            message = (
+                message_model._base_manager.filter(
+                    metadata__twilio_sid=vendor_sid,
+                    channel__credential_id=account.credential_id,
+                )
+                .order_by("pk")
+                .first()
+            )
+            if message is not None:
                 message.status = message_model.MessageStatus.FAILED
                 message.save(update_fields=["status", "updated_at"])
     return HttpResponse(status=204)
 
 
-def _channel_for_number(recipient: str) -> Any | None:
-    """Return the messaging channel owning ``recipient`` as its sending number."""
+def _channel_for_number(account: Any, recipient: str) -> Any | None:
+    """Return the verified account's channel owning ``recipient`` as its number."""
 
     if not recipient:
         return None
     channel_model = apps.get_model("messaging", "Channel")
     return (
-        channel_model._base_manager.filter(backend_class="twilio", config__from_number=recipient)
+        channel_model._base_manager.filter(
+            backend_class="twilio",
+            config__from_number=recipient,
+            credential_id=account.credential_id,
+        )
         .order_by("pk")
         .first()
     )
