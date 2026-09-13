@@ -49,13 +49,13 @@ gate on the account's read/write plus const admin.
 
 | Model | Purpose | Key facts |
 |---|---|---|
-| `twilio.Number` | Inbound DID | `phone_number`, `friendly_name`, `external_id` (SID), destination (`StateField` `user`/`callflow`/`twiml` + matching FK), `is_ignored`; computed webhook URLs pushed to Twilio on save/sync; `route_call()` renders the destination's TwiML |
-| `twilio.Extension` | Internal extension plan | `number` (unique per account), destination FK trio (`VoiceUser` / `Callflow` / `TwimlApp`); `render()` delegates to the destination |
+| `twilio.Number` | Inbound DID | `phone_number`, `friendly_name`, `external_id` (SID), destination (`StateField` `user`/`callflow` + matching FK; a raw-TwiML destination is staged with the TwiML-app follow-up), `is_ignored`; webhook URLs pushed to Twilio on sync; `route_call()` renders the destination's TwiML |
+| `twilio.Extension` | Internal extension plan | `number` (unique per account), destination (`VoiceUser` / `Callflow`); `render()` delegates to the destination and its save stamps the owner's denormalized `twilio_extension_number` |
 | `twilio.Callflow` + `twilio.CallflowChoice` | IVR | prompt/say fields, `language`/`voice`, gather config (input type, timeout, digits, hints), choices (digits/speech → extension), `ring_users`, voicemail fallback; `render()` emits `<Gather>`/`<Say>`/`<Dial>`; `gather_action()` routes DTMF/speech input |
 | `twilio.OutgoingCallerId` | Outbound caller IDs | `number` (E.164, unique), `kind` (`verified_callerid` / `owned_number`), `status`, `is_default` (single default; verified-only for caller-id kind), Twilio validation flow (US1 only) + status webhook; sync covers both Twilio lists |
-| `twilio.TwimlApp` | Twilio Application | `external_id`, name, raw TwiML (Django-template-rendered). The source's `twipy` (exec of stored Python) is **dropped deliberately** — arbitrary server-side exec is not a portable contract; `model_method` routing becomes ordinary view dispatch |
-| `twilio.SipDomain` | SIP domain + credential list | staged after the core flows: domain/credential CRUD against Twilio, `route_call()` for SIP/client/WhatsApp inbound |
-| `twilio.UserCallflowStep` (+ per-call walk state) | Ring order per user | `voice_user`, `priority`, `kind` (`client`/`sip`/`voicemail`); the `<Dial action>` walk carries already-dialed steps in the action URL before the ledger call exists, then folds them into per-call rows |
+| `twilio.TwimlApp` | Twilio Application | **staged** with the softphone follow-up (numbers and gathers point their URLs straight at this addon's webhooks, so v1 needs no Application rows). The source's `twipy` (exec of stored Python) is **dropped deliberately** — arbitrary server-side exec is not a portable contract; `model_method` routing becomes ordinary view dispatch |
+| `twilio.SipDomain` | SIP domain | imported by sync (subdomain, SID) so registered endpoints route and client identities resolve; `route_call()` dials extensions or external numbers with the calling agent's caller ID. Domain/credential **provisioning** against Twilio is a staged follow-up |
+| Ring order per user | — no table | The order derives from the `VoiceUser` donor fields (client/sip priorities, voicemail last) and the `<Dial action>` URL carries the walk position (`?step=N`), so there is no step table and no per-call walk state — one mechanism for the ledger and pre-ledger paths alike |
 
 `VoiceUser` gains Twilio fields through an `extends = "connect.VoiceUser"`
 donor: `twilio_extension` (FK), `twilio_extension_number` (denormalized),
@@ -87,10 +87,10 @@ never empty) is a `VoiceUser` donor method.
   outer leg's caller ID.
 - **Recordings**: `POST /twilio/recording-status/<account>` → API fetch for
   media details → `Recording.objects.register(...)`; voicemail callback
-  writes the call's voicemail fields. Runtime recording control implements
-  the core backend hooks over the Recordings API (live statuses
-  `in-progress`/`processing`/`paused`; parent-leg walk for callflow-recorded
-  calls).
+  writes the call's voicemail fields. Runtime recording control (the core
+  backend hooks over the Recordings API — live statuses
+  `in-progress`/`processing`/`paused`, parent-leg walk for callflow-recorded
+  calls) is staged with the softphone, its only caller.
 
 ## Messaging (SMS / WhatsApp)
 
@@ -104,9 +104,13 @@ No message models here. The addon contributes
   `client.messages.create(...)` (WhatsApp first when the thread is WhatsApp,
   the `whatsapp:` prefix convention preserved).
 - **Inbound**: `POST /twilio/sms/<account>` → signature check → map to
-  `ParsedMessage` (platform `phone`/`whatsapp`, media as `MediaItem`s) →
+  `ParsedMessage` (platform `phone`/`whatsapp`) →
   `Message.objects.ingest([...], channel=...)`. Thread resolution, partner
-  handles and chatter are all owned by `messaging`/`parties`.
+  handles and chatter are all owned by `messaging`/`parties`. The adapter
+  stamps the peer number into the thread's creation metadata (`peer`) — the
+  map's namespaced thread key is not the adapter's to decode — and outbound
+  delivery reads its recipient from that fact. MMS media download is staged
+  (it needs the account credential fetch path).
 - **Status**: `POST /twilio/sms-status/<account>` updates the delivered
   message's status through the messaging owner.
 
@@ -120,9 +124,10 @@ Mounted by the framework's URL aggregator (addons contribute `urlpatterns`):
 
 | Route | Handler |
 |---|---|
-| `twilio/voice/<account_sqid>` | inbound call routing (number/domain) |
+| `twilio/voice/<account_sqid>` | inbound call to a DID (ledger + `Number.route_call`) |
+| `twilio/domain/<account_sqid>` | outbound call from a SIP endpoint / client (`SipDomain.route_call`) |
 | `twilio/status/<account_sqid>` | call status callbacks |
-| `twilio/dial-action/<leg_context>` | `<Dial action>` walk callback |
+| `twilio/dial-action/<account_sqid>/<voice_user_sqid>?step=N` | `<Dial action>` ring-order walk callback |
 | `twilio/gather/<callflow_sqid>` | IVR gather results |
 | `twilio/recording-status/<account_sqid>` | recording completed |
 | `twilio/vm-status/<account_sqid>` | voicemail recording |
@@ -138,7 +143,9 @@ manager verbs with `system_context`.
 ## Deferred (spec'd, not in the first cut)
 
 - Softphone web fragment (Twilio Voice JS SDK device, JWT via API key/secret,
-  keypad/tabs) — a follow-up web package composing the console slots.
+  keypad/tabs) and the runtime recording-control hooks it drives.
 - SIP domain CRUD against Twilio + SIP credential lifecycle per user.
-- WhatsApp senders, content templates, WhatsApp voice calling.
+- TwiML application rows (needed only by the softphone's outgoing app).
+- WhatsApp senders, content templates, WhatsApp voice calling; MMS media
+  download on inbound messages.
 - Call price fetching, transfer verbs, `twipy` (dropped, not deferred).

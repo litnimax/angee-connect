@@ -324,3 +324,50 @@ class LedgerIsolationTests(TestCase):
         leg_model = _model("CallLeg")
         self.assertEqual([row.pk for row in leg_model.objects.with_actor(agent.user).filter(pk=leg.pk)], [leg.pk])
         self.assertEqual(list(leg_model.objects.with_actor(outsider).filter(pk=leg.pk)), [])
+
+
+class RecordingMediaProxyTests(TestCase):
+    """The authenticated recording audio proxy."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        super().setUpClass()
+        call_command("rebac", "sync", verbosity=0)
+
+    def _recording_for(self, agent: Any) -> Any:
+        leg = _model("CallLeg").objects.record_event(
+            None,
+            LegEvent(
+                external_id=f"M-{agent.pk}",
+                caller="+15551230000",
+                technical_direction="inbound",
+                status=CallStatus.COMPLETED,
+                called_voice_user_id=agent.pk,
+            ),
+        )
+        call = _model("Call").objects.record_leg_event(leg)
+        return _model("Recording").objects.register(
+            call=call, leg=leg, external_id=f"RE-{agent.pk}", media_url="https://media.example.test/a.wav"
+        )
+
+    def test_participant_streams_audio_outsider_gets_404(self) -> None:
+        """The proxy authorizes through the call's participant scope."""
+
+        from unittest import mock
+
+        agent = _voice_user("agent-media")
+        outsider = _user("outsider-media")
+        recording = self._recording_for(agent)
+        fake_response = mock.Mock(status_code=200, content=b"RIFFaudio", headers={"content-type": "audio/wav"})
+        with mock.patch("connect.base.views.HttpClient") as client_class:
+            client_class.return_value.get.return_value = fake_response
+            with system_context(reason="connect tests login"):
+                # force_login's last_login save is a REBAC-guarded write.
+                self.client.force_login(agent.user, backend="angee.iam.auth.ModelBackend")
+            allowed = self.client.get(f"/connect/recordings/{recording.sqid}/audio")
+            with system_context(reason="connect tests login"):
+                self.client.force_login(outsider, backend="angee.iam.auth.ModelBackend")
+            denied = self.client.get(f"/connect/recordings/{recording.sqid}/audio")
+        self.assertEqual(allowed.status_code, 200)
+        self.assertEqual(allowed.content, b"RIFFaudio")
+        self.assertEqual(denied.status_code, 404)

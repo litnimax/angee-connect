@@ -44,9 +44,12 @@ ledger** and the **provider dispatch seams**. That is what `connect.base` owns.
 
 Fields: `partner` (FK `parties.Party`, null), `caller` / `called` (raw numbers
 or URIs as first observed), `direction` (`StateField`:
-`incoming`/`outgoing`/`internal`), `call_type` (`StateField`:
-`phone`/`whatsapp`), `status` (provider-normalized string; terminal set owned
-by the model), `duration` (seconds), `caller_voice_user` /
+`incoming`/`outgoing`/`internal`), `medium` (`StateField`:
+`phone`/`whatsapp` — the source's `call_type`, renamed: the GraphQL node for
+`Call` already owns the `CallType` name, and "medium" names the fact
+precisely), `status` (`StateField` over the normalized `CallStatus`
+vocabulary; the terminal set is owned by the model), `duration` (seconds),
+`caller_voice_user` /
 `answered_voice_user` (FK `connect.VoiceUser`), `called_voice_users` (M2M),
 `voicemail_url` + `voicemail_duration`, `transcript` (text), `summary` (text),
 `has_error` / `error_code` / `error_message`.
@@ -121,9 +124,12 @@ Behavior:
   beat task (never inline in the webhook request).
 - `Recording.set_analysis(transcript, summary)` — syncs the durable copy up to
   the call; deleting a recording preserves the call's analysis.
-- Media access: an authenticated proxy view streams `media_url` with
-  credentials from the owning provider backend (`TelephonyBackend.media_auth`),
-  or serves the stored `storage.File`.
+- Media access: the authenticated proxy view
+  (`connect/recordings/<sqid>/audio`) authorizes the recording read through
+  REBAC, asks the registered backends for host-scoped credentials
+  (`TelephonyBackend.media_auth`), and streams through the framework's
+  SSRF-pinned `integrate.http.HttpClient`. Serving a stored `storage.File`
+  is staged with the providers that need it.
 - Transcription/summary **implementations are a seam, not a v1 feature**:
   `TranscriptionBackend` is an `ImplClassField` registry
   (`CONNECT_TRANSCRIPTION_BACKEND_CLASSES`) with a `none` null impl. An OpenAI
