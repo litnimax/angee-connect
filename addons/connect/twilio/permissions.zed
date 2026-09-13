@@ -1,0 +1,79 @@
+// Authorization schema for the Twilio provider addon.
+// @rebac_package: twilio
+// @rebac_package_version: 0.1.0
+// @rebac_schema_revision: 1
+
+// The account derives everything from its Integration parent (the
+// messaging/channel four-line pattern); every configuration row derives from
+// its account, and a call-flow choice from its flow. Webhook writes run
+// elevated inside manager/model verbs — Twilio is not a REBAC principal.
+
+definition twilio/twilioaccount {
+    relation integration: integrate/integration // rebac:field=integration_ptr
+    relation admin:       angee/role            // rebac:const=admin
+
+    permission create = admin->member
+    permission read   = integration->read + admin->member
+    permission write  = integration->write + admin->member
+    permission delete = integration->write + admin->member
+}
+
+definition twilio/number {
+    relation account: twilio/twilioaccount // rebac:field=account
+    relation admin:   angee/role           // rebac:const=admin
+
+    permission create = admin->member
+    permission read   = account->read + admin->member
+    permission write  = account->write + admin->member
+    permission delete = account->write + admin->member
+}
+
+definition twilio/extension {
+    relation account: twilio/twilioaccount // rebac:field=account
+    relation admin:   angee/role           // rebac:const=admin
+
+    permission create = admin->member
+    permission read   = account->read + admin->member
+    permission write  = account->write + admin->member
+    permission delete = account->write + admin->member
+}
+
+definition twilio/callflow {
+    relation account: twilio/twilioaccount // rebac:field=account
+    relation admin:   angee/role           // rebac:const=admin
+
+    permission create = admin->member
+    permission read   = account->read + admin->member
+    permission write  = account->write + admin->member
+    permission delete = account->write + admin->member
+}
+
+definition twilio/callflowchoice {
+    relation callflow: twilio/callflow // rebac:field=callflow
+    relation admin:    angee/role      // rebac:const=admin
+
+    permission create = admin->member
+    permission read   = callflow->read + admin->member
+    permission write  = callflow->write + admin->member
+    permission delete = callflow->write + admin->member
+}
+
+definition twilio/outgoingcallerid {
+    relation account: twilio/twilioaccount // rebac:field=account
+    relation admin:   angee/role           // rebac:const=admin
+
+    permission create = admin->member
+    permission read   = account->read + admin->member
+    permission write  = account->write + admin->member
+    permission delete = account->write + admin->member
+}
+
+definition twilio/sipdomain {
+    relation account: twilio/twilioaccount // rebac:field=account
+    relation admin:   angee/role           // rebac:const=admin
+
+    permission create = admin->member
+    permission read   = account->read + admin->member
+    permission write  = account->write + admin->member
+    permission delete = account->write + admin->member
+}

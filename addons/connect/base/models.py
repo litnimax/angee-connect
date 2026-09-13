@@ -20,6 +20,7 @@ from __future__ import annotations
 import re
 from typing import Any
 
+from connect.base.backends import LegEvent, TelephonyBackend
 from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.db import models, transaction
@@ -31,8 +32,6 @@ from angee.base.impl import ImplClassField
 from angee.base.mixins import AuditMixin, SqidMixin
 from angee.base.models import AngeeManager, AngeeModel, AngeeQuerySet
 from angee.messaging.models import ThreadedModelMixin
-
-from connect.base.backends import LegEvent, TelephonyBackend
 
 
 class CallStatus(models.TextChoices):

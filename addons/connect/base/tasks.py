@@ -6,14 +6,13 @@ import logging
 from typing import Any
 
 from celery import shared_task
+from connect.base.backends import TranscriptionBackend
 from django.apps import apps
 from django.conf import settings
 from rebac import system_context
 
 from angee.base.impl import resolve_impl_class
 from angee.jobs.locks import LockKey, task_lock
-
-from connect.base.backends import TranscriptionBackend
 
 logger = logging.getLogger(__name__)
 

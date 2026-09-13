@@ -1,0 +1,19 @@
+# Angee addon manifest. The declarative contract hatch-angee compiles into
+# package metadata and entry points.
+[addon]
+name = "connect.twilio"
+description = "Twilio provider: account connection, numbers, extensions, call flows, caller IDs, SIP domains, webhooks, SMS/WhatsApp messaging."
+keywords = ["twilio", "telephony", "voice", "sms", "whatsapp"]
+category = "Connect"
+depends_on = [
+  "connect.base",
+  "angee.integrate",
+  "angee.messaging",
+  "angee.parties",
+]
+dependencies = [
+  "twilio>=9",
+]
+
+[resources]
+master = [{ path = "resources/master/010_integrate.vendor.yaml", adopt = "slug" }]

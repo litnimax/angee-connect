@@ -11,14 +11,13 @@ from __future__ import annotations
 
 from typing import Any
 
+from connect.base.backends import LegEvent
+from connect.base.models import CallMedium, CallStatus
 from django.apps import apps
 from django.core.exceptions import ValidationError
 from django.core.management import call_command
 from django.test import TestCase
 from rebac import system_context
-
-from connect.base.backends import LegEvent
-from connect.base.models import CallMedium, CallStatus
 
 
 def _model(name: str) -> Any:
@@ -196,7 +195,13 @@ class CallAssemblyTests(TestCase):
         """Status tracks the newest leg while duration stays with the first."""
 
         _leg, call = self._record(
-            LegEvent(external_id="A3", caller="+15551", technical_direction="inbound", status=CallStatus.IN_PROGRESS, duration=120)
+            LegEvent(
+                external_id="A3",
+                caller="+15551",
+                technical_direction="inbound",
+                status=CallStatus.IN_PROGRESS,
+                duration=120,
+            )
         )
         _child, call = self._record(
             LegEvent(
