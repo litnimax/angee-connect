@@ -1,0 +1,14 @@
+# Angee addon manifest. The declarative contract hatch-angee compiles into
+# package metadata and entry points.
+[addon]
+name = "connect.base"
+description = "Provider-agnostic telephony: call ledger, recordings, transcription seam, voice-user profiles, provider dispatch."
+keywords = ["telephony", "calls", "voice", "pbx", "recordings"]
+category = "Connect"
+depends_on = [
+  "angee.iam",
+  "angee.parties",
+  "angee.messaging",
+  "angee.integrate",
+  "angee.storage",
+]
