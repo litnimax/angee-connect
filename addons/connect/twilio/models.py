@@ -29,12 +29,14 @@ from django.db import models, transaction
 from django.urls import reverse
 from rebac import system_context
 
-from angee.base.fields import StateField
+from angee.base.fields import EncryptedField, StateField
 from angee.base.impl import ImplClassField
 from angee.base.mixins import AuditMixin, SqidMixin
 from angee.base.models import AngeeManager, AngeeModel, AngeeQuerySet
 from angee.integrate.errors import IntegrationError
 from angee.integrate.models import Bridge
+from twilio.jwt.access_token import AccessToken
+from twilio.jwt.access_token.grants import VoiceGrant
 from twilio.twiml.voice_response import VoiceResponse
 
 MAX_EXTENSION_LENGTH = 4
@@ -102,6 +104,13 @@ class TwilioAccount(Bridge):
     """Registry key for the account backend (one vendor, one key; the registry
     shape keeps the impl swappable in tests)."""
 
+    api_key_sid = models.CharField(max_length=64, blank=True, default="")
+    """Twilio API Key SID used to mint Voice SDK access tokens (web phone)."""
+    api_key_secret = EncryptedField(blank=True, default="")
+    """The API key's signing secret — Fernet at rest, never on a GraphQL type."""
+    voice_app_external_id = models.CharField(max_length=64, blank=True, default="")
+    """SID of the provisioned Voice SDK TwiML Application (outgoing web calls)."""
+
     objects = TwilioAccountManager()
 
     class Meta:
@@ -135,6 +144,104 @@ class TwilioAccount(Bridge):
         """Validate one inbound webhook request for this account."""
 
         return self.backend.verify_webhook(request)
+
+    def ensure_voice_application(self) -> str:
+        """Provision the account's Voice SDK application; return its SID.
+
+        The web phone's outgoing calls execute the application's ``voice_url``
+        — this addon's ``twilio/app`` webhook — so provisioning needs the
+        public ``webhook_base_url``. Idempotent: an existing application is
+        re-pointed, a missing one recreated.
+        """
+
+        voice_url = self.backend.webhook_url(reverse("twilio_app", kwargs={"account_sqid": self.sqid}))
+        status_url = self.backend.webhook_url(reverse("twilio_status", kwargs={"account_sqid": self.sqid}))
+        client = self.backend.client()
+        try:
+            if self.voice_app_external_id:
+                client.applications(self.voice_app_external_id).update(
+                    voice_url=voice_url, status_callback=status_url
+                )
+                return str(self.voice_app_external_id)
+            application = client.applications.create(
+                friendly_name="Angee Connect",
+                voice_url=voice_url,
+                status_callback=status_url,
+            )
+        except Exception as error:  # noqa: BLE001 — vendor text (it carries the SID) stays out of band.
+            raise IntegrationError("Twilio refused the voice application provisioning.") from error
+        with system_context(reason="connect.twilio.voice_app"):
+            self.voice_app_external_id = str(application.sid)
+            self.save(update_fields=["voice_app_external_id", "updated_at"])
+        return str(self.voice_app_external_id)
+
+    def client_token(self, voice_user: models.Model) -> dict[str, Any]:
+        """Mint a Voice SDK access token for ``voice_user``'s web phone.
+
+        Requires the account's API key pair (tokens are never signed with the
+        Auth Token) and the user's client identity. The token allows incoming
+        calls and, once the voice application is provisioned, outgoing ones.
+        """
+
+        if not (self.api_key_sid and self.api_key_secret):
+            raise ValidationError("Set the Twilio API key on the account to enable the web phone.")
+        identity = voice_user.twilio_client_identity()
+        if not identity:
+            raise ValidationError("Enable the Twilio web phone (username and SIP domain) for this user first.")
+        material = self.credential_material()
+        token = AccessToken(
+            material["username"],
+            self.api_key_sid,
+            str(self.api_key_secret),
+            identity=identity,
+            ttl=3600,
+        )
+        token.add_grant(
+            VoiceGrant(
+                outgoing_application_sid=self.voice_app_external_id or None,
+                incoming_allow=True,
+            )
+        )
+        return {
+            "token": token.to_jwt(),
+            "identity": identity,
+            "edge": self.backend.config().edge,
+            "record_calls": bool(voice_user.record_calls),
+        }
+
+    def route_dialed(self, dialed: str, params: Any) -> str:
+        """Route one agent-dialed value: an extension, or an external number.
+
+        The shared core behind the SIP-domain and Voice-application inbound
+        paths: an exact extension wins; a longer number dials out with the
+        calling agent's caller ID; anything else ends with a spoken error
+        rather than looping back inbound.
+        """
+
+        dialed = "".join(ch for ch in (dialed or "") if ch.isdigit() or ch == "+")
+        extension_model = self._meta.apps.get_model("twilio", "Extension")
+        with system_context(reason="connect.twilio.route_dialed"):
+            extension = extension_model._base_manager.filter(account=self, number=dialed).first()
+        if extension is not None:
+            return extension.render(params)
+        if dialed and len(dialed.lstrip("+")) > MAX_EXTENSION_LENGTH:
+            caller = str(params.get("Caller", params.get("From", "")) or "")
+            calling_user = self._meta.apps.get_model("connect", "VoiceUser").objects.get_by_uri(caller)
+            caller_id = calling_user.twilio_caller_id_value(self) if calling_user is not None else ""
+            response = VoiceResponse()
+            dial = response.dial(caller_id=caller_id or None)
+            dial.number(
+                f"+{dialed.lstrip('+')}",
+                status_callback=self.backend.webhook_url(
+                    reverse("twilio_status", kwargs={"account_sqid": self.sqid})
+                ),
+                status_callback_event="initiated answered completed",
+            )
+            return str(response)
+        response = VoiceResponse()
+        _say(response, "Extension not found. Goodbye!")
+        response.hangup()
+        return str(response)
 
     def sync(self) -> int:
         """Reconcile Twilio state: numbers, caller IDs, and SIP domains."""
@@ -1249,41 +1356,14 @@ class SipDomain(SqidMixin, AuditMixin, AngeeModel):
         return f"{self.subdomain}.sip.twilio.com"
 
     def route_call(self, params: Any) -> str:
-        """Route an outbound call a registered SIP endpoint or web client placed.
+        """Route an outbound call a registered SIP endpoint placed.
 
-        The dialed value is an extension (ring the internal destination) or an
-        external number (dial out with the calling agent's caller ID). Dialing
-        an unknown short value ends with a spoken error rather than a loop
-        back inbound.
+        Strips the SIP envelope off the dialed value, then delegates to the
+        account's shared dialed-value routing (extension, external number, or
+        a spoken error — never a loop back inbound).
         """
 
-        raw_to = str(params.get("To", params.get("Called", "")) or "")
-        dialed = raw_to
+        dialed = str(params.get("To", params.get("Called", "")) or "")
         if dialed.startswith("sip:"):
             dialed = dialed[4:].partition("@")[0]
-        dialed = "".join(ch for ch in dialed if ch.isdigit() or ch == "+")
-        extension_model = self._meta.apps.get_model("twilio", "Extension")
-        with system_context(reason="connect.twilio.domain_route"):
-            extension = extension_model._base_manager.filter(account=self.account, number=dialed).first()
-        if extension is not None:
-            return extension.render(params)
-        if dialed and len(dialed.lstrip("+")) > MAX_EXTENSION_LENGTH:
-            caller = str(params.get("Caller", params.get("From", "")) or "")
-            calling_user = self._meta.apps.get_model("connect", "VoiceUser").objects.get_by_uri(caller)
-            caller_id = (
-                calling_user.twilio_caller_id_value(self.account) if calling_user is not None else ""
-            )
-            response = VoiceResponse()
-            dial = response.dial(caller_id=caller_id or None)
-            dial.number(
-                f"+{dialed.lstrip('+')}",
-                status_callback=self.account.backend.webhook_url(
-                    reverse("twilio_status", kwargs={"account_sqid": self.account.sqid})
-                ),
-                status_callback_event="initiated answered completed",
-            )
-            return str(response)
-        response = VoiceResponse()
-        _say(response, "Extension not found. Goodbye!")
-        response.hangup()
-        return str(response)
+        return self.account.route_dialed(dialed, params)

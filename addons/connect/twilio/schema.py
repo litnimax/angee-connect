@@ -17,7 +17,9 @@ import strawberry_django
 from connect.base.schema import VoiceUserType
 from connect.twilio.connect import create_twilio_account, create_twilio_messaging_channel
 from django.apps import apps
+from django.core.exceptions import ValidationError
 from django.utils import timezone
+from django.views.decorators.debug import sensitive_variables
 from strawberry import auto
 
 from angee.graphql.actions import ActionResult, action_guard, authorized_action_target
@@ -36,6 +38,7 @@ Callflow = apps.get_model("twilio", "Callflow")
 CallflowChoice = apps.get_model("twilio", "CallflowChoice")
 OutgoingCallerId = apps.get_model("twilio", "OutgoingCallerId")
 SipDomain = apps.get_model("twilio", "SipDomain")
+VoiceUser = apps.get_model("connect", "VoiceUser")
 
 
 @strawberry_django.type(TwilioAccount)
@@ -229,10 +232,21 @@ _SIP_DOMAIN_RESOURCE = hasura_model_resource(
 
 
 @strawberry.type
+class TwilioClientTokenType:
+    """One minted Voice SDK access token for the session user's web phone."""
+
+    token: str
+    identity: str
+    edge: str
+    record_calls: bool
+
+
+@strawberry.type
 class ConnectTwilioMutation:
     """Console verbs for the Twilio provider."""
 
     @strawberry.mutation(permission_classes=ADMIN_PERMISSION_CLASSES)
+    @sensitive_variables("auth_token", "api_key_secret")
     def connect_twilio_account(
         self,
         info: strawberry.Info,
@@ -240,6 +254,8 @@ class ConnectTwilioMutation:
         account_sid: str,
         auth_token: str,
         webhook_base_url: str = "",
+        api_key_sid: str = "",
+        api_key_secret: str = "",
     ) -> TwilioAccountType:
         """Verify Twilio credentials and create the connected account."""
 
@@ -251,7 +267,42 @@ class ConnectTwilioMutation:
                 account_sid=account_sid,
                 auth_token=auth_token,
                 webhook_base_url=webhook_base_url,
+                api_key_sid=api_key_sid,
+                api_key_secret=api_key_secret,
             ),
+        )
+
+    @strawberry.mutation
+    @action_guard("Could not provision the voice application.", errors=(IntegrationError,))
+    def provision_twilio_voice_app(self, info: strawberry.Info, id: strawberry.ID) -> ActionResult:
+        """Create or re-point the account's Voice SDK application."""
+
+        account = authorized_action_target(info, TwilioAccount, id, "write")
+        sid = account.ensure_voice_application()
+        return ActionResult(ok=True, message=f"Voice application ready ({sid}).")
+
+    @strawberry.mutation
+    def twilio_client_token(self, info: strawberry.Info) -> TwilioClientTokenType:
+        """Mint the session user's own Voice SDK token.
+
+        Always the caller's own voice profile — the web phone cannot mint a
+        token for someone else's identity. Raises the profile/key validation
+        errors in band as GraphQL errors (the softphone shows "no web phone").
+        """
+
+        user = session_user(info)
+        voice_user = VoiceUser.objects.filter(user=user).select_related("twilio_account").first()
+        if voice_user is None:
+            raise ValidationError("You have no voice profile.")
+        account = voice_user.twilio_account_for_user()
+        if account is None:
+            raise ValidationError("No connected Twilio account handles this user's calls.")
+        payload = account.client_token(voice_user)
+        return TwilioClientTokenType(
+            token=str(payload["token"]),
+            identity=str(payload["identity"]),
+            edge=str(payload["edge"]),
+            record_calls=bool(payload["record_calls"]),
         )
 
     @strawberry.mutation
@@ -327,6 +378,7 @@ _NODES = (
     TwilioCallflowChoiceType,
     TwilioOutgoingCallerIdType,
     TwilioSipDomainType,
+    TwilioClientTokenType,
 )
 
 

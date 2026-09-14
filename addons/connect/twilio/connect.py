@@ -25,19 +25,31 @@ def create_twilio_account(
     account_sid: str,
     auth_token: str,
     webhook_base_url: str = "",
+    api_key_sid: str = "",
+    api_key_secret: str = "",
 ) -> Any:
-    """Probe the Twilio credentials, then persist the connected account."""
+    """Probe the Twilio credentials, then persist the connected account.
+
+    The optional API key pair enables the web phone (Voice SDK tokens are
+    signed with an API key, never the Auth Token); it lands on the account row
+    with the secret Fernet-encrypted.
+    """
 
     sid = str(account_sid).strip()
     token = str(auth_token).strip()
     display_name = str(name).strip() or "Twilio"
     if not sid or not token:
         raise ValueError("A Twilio Account SID and Auth Token are required.")
+    key_sid = str(api_key_sid).strip()
+    key_secret = str(api_key_secret).strip()
+    if bool(key_sid) != bool(key_secret):
+        raise ValueError("A Twilio API key needs both its SID and its secret.")
 
     # The SDK call stays outside system_context and any transaction: failed
     # auth must leave no credential/account rows and hold no database lock.
+    # The account fetch is the universal probe (trial accounts lack Balance).
     try:
-        TwilioAccountBackend.client_class(sid, token).balance.fetch()
+        TwilioAccountBackend.client_class(sid, token).api.accounts(sid).fetch()
     except Exception as error:  # noqa: BLE001 — vendor text stays out of the operator message.
         raise ValueError("Twilio rejected the Account SID or Auth Token.") from error
 
@@ -60,6 +72,8 @@ def create_twilio_account(
             display_name=display_name,
             created_by_id=user.pk,
             config=config,
+            api_key_sid=key_sid,
+            api_key_secret=key_secret,
         )
         account.connect(credential=credential)
     return account

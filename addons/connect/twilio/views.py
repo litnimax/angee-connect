@@ -95,6 +95,24 @@ def domain(request: HttpRequest, account_sqid: str) -> HttpResponse:
 
 @csrf_exempt
 @require_POST
+def app_voice(request: HttpRequest, account_sqid: str) -> HttpResponse:
+    """Route an outgoing call the Voice SDK web phone placed.
+
+    Twilio executes the account's voice application when a web client
+    connects; the dialed value arrives in ``To`` and routes through the
+    account's shared dialed-value core.
+    """
+
+    account = _account_for(account_sqid)
+    with system_context(reason=_REASON):
+        if account is None or not account.verify_webhook(request):
+            return _reject_twiml()
+        account.record_call_event(request.POST)
+        return _twiml(account.route_dialed(str(request.POST.get("To", "") or ""), request.POST))
+
+
+@csrf_exempt
+@require_POST
 def status(request: HttpRequest, account_sqid: str) -> HttpResponse:
     """Record a call status callback into the shared ledger."""
 

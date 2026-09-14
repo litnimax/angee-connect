@@ -8,6 +8,7 @@ from django.urls import path
 urlpatterns = [
     path("twilio/voice/<str:account_sqid>", views.voice, name="twilio_voice"),
     path("twilio/domain/<str:account_sqid>", views.domain, name="twilio_domain"),
+    path("twilio/app/<str:account_sqid>", views.app_voice, name="twilio_app"),
     path("twilio/status/<str:account_sqid>", views.status, name="twilio_status"),
     path(
         "twilio/dial-action/<str:account_sqid>/<str:voice_user_sqid>",

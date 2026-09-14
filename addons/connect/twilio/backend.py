@@ -85,13 +85,25 @@ class TwilioAccountBackend(BridgeImpl):
         return TwilioAccountConfig.model_validate(self.bridge.config or {})
 
     def test_connection(self) -> str:
-        """Prove the credentials by fetching the account balance."""
+        """Prove the credentials by fetching the account itself.
 
+        The account fetch is the one probe every account answers; the Balance
+        endpoint is absent on some (trial) accounts, so it only decorates the
+        message when available.
+        """
+
+        material = self.bridge.credential_material()
+        client = self.client()
         try:
-            balance = self.client().balance.fetch()
+            account = client.api.accounts(material["username"]).fetch()
         except Exception as error:  # noqa: BLE001 — vendor text must not reach the operator.
             raise IntegrationError("Twilio rejected the account credentials.") from error
-        return f"Connected. Balance: {balance.balance} {balance.currency}"
+        message = f"Connected. Account: {account.friendly_name} ({account.status})."
+        try:
+            balance = client.balance.fetch()
+        except Exception:  # noqa: BLE001 — no Balance API on this account; the probe already passed.
+            return message
+        return f"{message} Balance: {balance.balance} {balance.currency}"
 
     def verify_webhook(self, request: Any) -> bool:
         """Validate one inbound webhook's ``X-Twilio-Signature``.

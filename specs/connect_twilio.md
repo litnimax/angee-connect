@@ -142,10 +142,16 @@ manager verbs with `system_context`.
 
 ## Deferred (spec'd, not in the first cut)
 
-- Softphone web fragment (Twilio Voice JS SDK device, JWT via API key/secret,
-  keypad/tabs) and the runtime recording-control hooks it drives.
+- Softphone web fragment (the Twilio Voice JS SDK device UI: keypad, tabs,
+  call controls) and the runtime recording-control hooks it drives. Its
+  **backend seam ships**: the account stores an API key pair (secret
+  Fernet-encrypted), `twilioClientToken` mints the session user's own Voice
+  JWT (identity + edge + `record_calls` for painting the recording state),
+  `provisionTwilioVoiceApp` creates/re-points the outgoing application, and
+  the `twilio/app` webhook routes web-client dials through the shared
+  dialed-value core (`TwilioAccount.route_dialed`, which the SIP-domain path
+  also delegates to).
 - SIP domain CRUD against Twilio + SIP credential lifecycle per user.
-- TwiML application rows (needed only by the softphone's outgoing app).
 - WhatsApp senders, content templates, WhatsApp voice calling; MMS media
   download on inbound messages.
 - Call price fetching, transfer verbs, `twipy` (dropped, not deferred).

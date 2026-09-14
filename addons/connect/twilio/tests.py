@@ -34,6 +34,21 @@ class FakeNumberList:
         return SimpleNamespace(update=lambda **kwargs: self.updates.append((sid, kwargs)))
 
 
+class FakeApplications:
+    """Callable-and-creatable stand-in for ``client.applications``."""
+
+    def __init__(self) -> None:
+        self.created: list[dict[str, Any]] = []
+        self.updates: list[tuple[str, dict[str, Any]]] = []
+
+    def create(self, **kwargs: Any) -> Any:
+        self.created.append(kwargs)
+        return SimpleNamespace(sid=f"AP{len(self.created):032d}")
+
+    def __call__(self, sid: str) -> Any:
+        return SimpleNamespace(update=lambda **kwargs: self.updates.append((sid, kwargs)))
+
+
 class FakeClient:
     """Minimal Twilio REST client double for the flows under test."""
 
@@ -45,8 +60,14 @@ class FakeClient:
     def __init__(self, sid: str, token: str) -> None:
         self.sid = sid
         self.token = token
+        self.api = SimpleNamespace(
+            accounts=lambda account_sid: SimpleNamespace(
+                fetch=lambda: SimpleNamespace(friendly_name="Fake Account", status="active")
+            )
+        )
         self.balance = SimpleNamespace(fetch=lambda: SimpleNamespace(balance="10.00", currency="USD"))
         self.incoming_phone_numbers = FakeNumberList(type(self).numbers)
+        self.applications = FakeApplications()
         self.outgoing_caller_ids = SimpleNamespace(list=lambda: list(type(self).caller_ids))
         self.sip = SimpleNamespace(domains=SimpleNamespace(list=lambda: list(type(self).domains)))
         self.calls = SimpleNamespace(create=self._create_call)
@@ -349,6 +370,70 @@ class OriginateTests(TwilioTestCase):
 
         with system_context(reason="twilio tests"), self.assertRaises(ValidationError):
             profile.originate("+15559998877")
+
+
+class SoftphoneTests(TwilioTestCase):
+    """The web-phone backend seam: voice application + client tokens."""
+
+    def _keyed_account(self) -> None:
+        with system_context(reason="twilio tests setup"):
+            self.account.api_key_sid = "SK" + "1" * 32
+            self.account.api_key_secret = "signing-secret"
+            self.account.save(update_fields=["api_key_sid", "api_key_secret", "updated_at"])
+
+    def test_ensure_voice_application_provisions_and_repoints(self) -> None:
+        """Provisioning creates the app once, then only re-points it."""
+
+        sid = self.account.ensure_voice_application()
+        self.assertTrue(sid.startswith("AP"))
+        with system_context(reason="twilio tests read"):
+            self.account.refresh_from_db()
+        self.assertEqual(self.account.voice_app_external_id, sid)
+        self.assertEqual(self.account.ensure_voice_application(), sid)
+
+    def test_client_token_mints_for_the_users_identity(self) -> None:
+        """A keyed account mints a Voice JWT bound to the user's client identity."""
+
+        self._keyed_account()
+        agent = self._voice_user("agent-token")
+        payload = self.account.client_token(agent)
+        self.assertTrue(str(payload["token"]).startswith("eyJ"))
+        self.assertEqual(payload["identity"], "agenttoken@agent-tokendom.sip.twilio.com")
+        self.assertTrue(payload["record_calls"])
+
+    def test_client_token_requires_the_api_key(self) -> None:
+        """Without an API key pair the token verb refuses with the config hint."""
+
+        from django.core.exceptions import ValidationError
+
+        agent = self._voice_user("agent-nokey")
+        with self.assertRaises(ValidationError):
+            self.account.client_token(agent)
+
+    def test_app_webhook_routes_extension_and_external(self) -> None:
+        """The voice-application webhook routes the dialed value both ways."""
+
+        agent = self._voice_user("agent-approute")
+        with system_context(reason="twilio tests setup"):
+            apps.get_model("twilio", "Extension").objects.create(
+                account=self.account, number="200", destination="user", voice_user=agent
+            )
+        internal = self.client.post(
+            f"/twilio/app/{self.account.sqid}",
+            {"CallSid": "CAapp1", "From": "client:agentapproute@agent-approutedom.sip.twilio.com", "To": "200"},
+        )
+        self.assertIn("agentapproute@agent-approutedom.sip.twilio.com", internal.content.decode())
+        external = self.client.post(
+            f"/twilio/app/{self.account.sqid}",
+            {
+                "CallSid": "CAapp2",
+                "From": "client:agentapproute@agent-approutedom.sip.twilio.com",
+                "To": "+15558887777",
+            },
+        )
+        body = external.content.decode()
+        self.assertIn("<Number", body)
+        self.assertIn("+15558887777", body)
 
 
 class MessagingTests(TwilioTestCase):
