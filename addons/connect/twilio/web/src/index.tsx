@@ -9,12 +9,14 @@ import {
   BadgeCheck,
   Globe,
   Hash,
+  Phone,
   PhoneForwarded,
   Plug,
   RefreshCw,
   Workflow,
 } from "lucide-react";
 
+import { PhoneDrawer } from "./phone/PhoneDrawer";
 import { ConnectTwilioAccountAction } from "./views/ConnectTwilioAccountAction";
 import { enTwilioMessages } from "./i18n";
 
@@ -139,6 +141,20 @@ const twilio = defineBaseAddon({
       content: <ConnectTwilioAccountAction />,
     },
   ],
+  // The web phone rides the console's right-edge drawer seam: sticky across
+  // navigation, one stripe tab. The drawer content unmounts on close, so all
+  // call state lives in the session phone engine (phone/engine.ts) and this
+  // panel is only its subscriber.
+  drawers: [
+    {
+      id: "twilio-phone",
+      edge: "right",
+      title: "Phone",
+      icon: "twilio-phone",
+      sequence: 40,
+      render: () => <PhoneDrawer />,
+    },
+  ],
   i18n: { twilio: enTwilioMessages },
   icons: {
     "twilio-group": Plug,
@@ -150,6 +166,7 @@ const twilio = defineBaseAddon({
     "twilio-sip-domains": Globe,
     "twilio-sync": RefreshCw,
     "twilio-validate": BadgeCheck,
+    "twilio-phone": Phone,
   },
 });
 

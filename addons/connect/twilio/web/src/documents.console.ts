@@ -15,16 +15,34 @@ export const ConnectTwilioAccountDocument = graphql(`
     $accountSid: String!
     $authToken: String!
     $webhookBaseUrl: String!
+    $apiKeySid: String!
+    $apiKeySecret: String!
   ) {
     connect_twilio_account(
       name: $name
       account_sid: $accountSid
       auth_token: $authToken
       webhook_base_url: $webhookBaseUrl
+      api_key_sid: $apiKeySid
+      api_key_secret: $apiKeySecret
     ) {
       id
       lifecycle
       runtime_status
+    }
+  }
+`);
+
+// The web phone's token mint: always the session user's own identity (the
+// server refuses anything else), so the mutation takes no arguments and the
+// phone engine re-fires it on `tokenWillExpire`.
+export const TwilioClientTokenDocument = graphql(`
+  mutation TwilioClientToken {
+    twilio_client_token {
+      token
+      identity
+      edge
+      record_calls
     }
   }
 `);

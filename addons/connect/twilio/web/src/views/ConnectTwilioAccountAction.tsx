@@ -44,6 +44,9 @@ export function ConnectTwilioAccountAction(): React.ReactElement {
         authToken: typeof values.authToken === "string" ? values.authToken : "",
         webhookBaseUrl:
           typeof values.webhookBaseUrl === "string" ? values.webhookBaseUrl : "",
+        apiKeySid: typeof values.apiKeySid === "string" ? values.apiKeySid : "",
+        apiKeySecret:
+          typeof values.apiKeySecret === "string" ? values.apiKeySecret : "",
       });
       if (!data?.connect_twilio_account.id) {
         return { ok: false, message: t("action.noResult") };
@@ -59,6 +62,8 @@ export function ConnectTwilioAccountAction(): React.ReactElement {
       { name: "accountSid", label: t("arg.accountSid") },
       { name: "authToken", widget: "password", label: t("arg.authToken") },
       { name: "webhookBaseUrl", label: t("arg.webhookBaseUrl"), optional: true },
+      { name: "apiKeySid", label: t("arg.apiKeySid"), optional: true },
+      { name: "apiKeySecret", widget: "password", label: t("arg.apiKeySecret"), optional: true },
     ],
     [t],
   );

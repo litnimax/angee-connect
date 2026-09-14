@@ -16,6 +16,7 @@
     "@angee/metadata": "workspace:*",
     "@angee/refine": "workspace:*",
     "@angee/ui": "workspace:*",
+    "@twilio/voice-sdk": "^2.12.1",
     "lucide-react": "^1.21.0"
   },
   "peerDependencies": {

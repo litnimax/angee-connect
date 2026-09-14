@@ -142,15 +142,17 @@ manager verbs with `system_context`.
 
 ## Deferred (spec'd, not in the first cut)
 
-- Softphone web fragment (the Twilio Voice JS SDK device UI: keypad, tabs,
-  call controls) and the runtime recording-control hooks it drives. Its
-  **backend seam ships**: the account stores an API key pair (secret
-  Fernet-encrypted), `twilioClientToken` mints the session user's own Voice
-  JWT (identity + edge + `record_calls` for painting the recording state),
-  `provisionTwilioVoiceApp` creates/re-points the outgoing application, and
-  the `twilio/app` webhook routes web-client dials through the shared
-  dialed-value core (`TwilioAccount.route_dialed`, which the SIP-domain path
-  also delegates to).
+- The softphone **ships as a v1**: the backend seam (API key pair on the
+  account, secret Fernet-encrypted; `twilioClientToken` minting the session
+  user's own Voice JWT; `provisionTwilioVoiceApp`; the `twilio/app` webhook
+  over the shared `TwilioAccount.route_dialed` core the SIP-domain path also
+  delegates to) plus the web fragment — a right-edge console drawer whose
+  call state lives in a session phone engine (`web/src/phone/engine.ts`,
+  lazy-loading `@twilio/voice-sdk`): dial/keypad, DTMF, mute, accept/reject,
+  click-to-call auto-answer, token refresh. Still staged on the phone:
+  runtime recording control, ringtone/audio assets, transfer UI, and
+  auto-registration on login (the engine registers on the first drawer open —
+  which also satisfies the browser's audio-gesture requirement).
 - SIP domain CRUD against Twilio + SIP credential lifecycle per user.
 - WhatsApp senders, content templates, WhatsApp voice calling; MMS media
   download on inbound messages.
