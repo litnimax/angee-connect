@@ -47,6 +47,7 @@ export const enTwilioMessages: Record<string, string> = {
   "phone.status.starting": "Connecting…",
   "phone.status.ready": "Ready",
   "phone.status.incoming": "Incoming call",
+  "phone.status.dialing": "Calling…",
   "phone.status.active": "On call",
   "phone.status.unavailable": "Web phone not configured",
   "phone.status.error": "Phone error",
@@ -59,6 +60,7 @@ export const enTwilioMessages: Record<string, string> = {
   "phone.hangup": "Hang up",
   "phone.call": "Call",
   "phone.dialPlaceholder": "Number or extension",
+  "phone.backspace": "Backspace",
   "phone.noToken": "The server returned no phone token.",
 };
 

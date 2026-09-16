@@ -21,6 +21,7 @@ export type PhoneStatus =
   | "starting"
   | "ready"
   | "incoming"
+  | "dialing"
   | "active"
   | "unavailable"
   | "error";
@@ -42,6 +43,8 @@ export interface PhoneState {
   recordCalls: boolean;
   /** Operator-safe reason for `unavailable`/`error`. */
   message: string;
+  /** Epoch ms the active call connected at; drives the UI timer. */
+  startedAt: number | null;
 }
 
 export type FetchToken = () => Promise<PhoneToken>;
@@ -53,6 +56,7 @@ const INITIAL: PhoneState = {
   muted: false,
   recordCalls: false,
   message: "",
+  startedAt: null,
 };
 
 /** One session-wide engine; the drawer UI is a subscriber, never the owner. */
@@ -147,7 +151,9 @@ class PhoneEngine {
 
   private adoptCall(call: Call): void {
     this.call = call;
-    call.on("accept", () => this.patch({ status: "active", muted: call.isMuted() }));
+    call.on("accept", () =>
+      this.patch({ status: "active", muted: call.isMuted(), startedAt: Date.now() })
+    );
     call.on("disconnect", () => this.dropCall());
     call.on("cancel", () => this.dropCall());
     call.on("reject", () => this.dropCall());
@@ -163,15 +169,16 @@ class PhoneEngine {
       status: this.device === null ? "idle" : "ready",
       peer: "",
       muted: false,
+      startedAt: null,
     });
   }
 
   async connect(to: string): Promise<void> {
     const destination = to.trim();
     if (this.device === null || this.call !== null || destination === "") return;
+    this.patch({ status: "dialing", peer: destination });
     const call = await this.device.connect({ params: { To: destination } });
     this.adoptCall(call);
-    this.patch({ status: "active", peer: destination });
   }
 
   accept(): void {

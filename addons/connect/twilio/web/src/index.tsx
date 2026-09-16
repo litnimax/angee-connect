@@ -7,10 +7,15 @@ import { resourceViewActionsSlot, type BaseMenuItem } from "@angee/ui";
 import { lazyRouteComponent } from "@tanstack/react-router";
 import {
   BadgeCheck,
+  Delete,
   Globe,
   Hash,
+  Mic,
+  MicOff,
   Phone,
+  PhoneCall,
   PhoneForwarded,
+  PhoneOff,
   Plug,
   RefreshCw,
   Workflow,
@@ -167,6 +172,11 @@ const twilio = defineBaseAddon({
     "twilio-sync": RefreshCw,
     "twilio-validate": BadgeCheck,
     "twilio-phone": Phone,
+    "twilio-call": PhoneCall,
+    "twilio-hangup": PhoneOff,
+    "twilio-mute": Mic,
+    "twilio-muted": MicOff,
+    "twilio-backspace": Delete,
   },
 });
 
