@@ -1,0 +1,27 @@
+build-system = { requires = ["hatch-angee>=1.1,<2"], build-backend = "hatch_angee" }
+
+[project]
+name = "connect-twilio"
+version = "1.0.0"
+requires-python = ">=3.14"
+description = "Twilio provider: account connection, numbers, extensions, call flows, caller IDs, SIP domains, webhooks, SMS/WhatsApp messaging."
+keywords = ["twilio", "telephony", "voice", "sms", "whatsapp"]
+dependencies = [
+  "connect-base>=1,<2",
+  "angee-base>=3,<4",
+  "angee-graphql>=3,<4",
+  "angee-iam>=3,<4",
+  "angee-integrate>=3,<4",
+  "angee-messaging>=3,<4",
+  "angee-parties>=3,<4",
+  "angee-web>=3,<4",
+  "django-compose>=0.1.0.dev1,<0.2",
+  "twilio>=9",
+]
+dynamic = ["entry-points"]
+
+[tool.angee.resources]
+master = [{ path = "master/010_integrate.vendor.yaml", adopt = "slug" }]
+
+[tool.angee.platform]
+category = "Integration"

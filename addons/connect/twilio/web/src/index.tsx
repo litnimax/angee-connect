@@ -2,9 +2,10 @@ import {
   defineBaseAddon,
   resourcePageRoutes,
   type BaseAddonRoute,
+  type MenuDeclarations,
 } from "@angee/app";
-import { resourceViewActionsSlot, type BaseMenuItem } from "@angee/ui";
 import { lazyRouteComponent } from "@tanstack/react-router";
+import { Field, Group } from "@angee/ui";
 import {
   BadgeCheck,
   Delete,
@@ -25,7 +26,7 @@ import { PhoneDrawer } from "./phone/PhoneDrawer";
 import { ConnectTwilioAccountAction } from "./views/ConnectTwilioAccountAction";
 import { enTwilioMessages } from "./i18n";
 
-const TWILIO_ID = "connect-twilio";
+const TWILIO_ID = "twilio";
 
 const ACCOUNT_MODEL = "twilio.TwilioAccount";
 
@@ -58,7 +59,6 @@ const twilioRoutes: readonly BaseAddonRoute[] = [
     "twilio.Callflow",
     { detailName: "twilio.callflow", menu: "twilio.callflows" },
   ),
-  // The choices route has no menu child of its own; it highlights Call Flows.
   ...resourcePageRoutes(
     "twilio.callflowChoices",
     "/twilio/callflow-choices",
@@ -67,7 +67,7 @@ const twilioRoutes: readonly BaseAddonRoute[] = [
       "CallflowChoicesPage",
     ),
     "twilio.CallflowChoice",
-    { detailName: "twilio.callflowChoice", menu: "twilio.callflows" },
+    { detailName: "twilio.callflowChoice", menu: "twilio.callflowChoices" },
   ),
   ...resourcePageRoutes(
     "twilio.callerIds",
@@ -85,81 +85,90 @@ const twilioRoutes: readonly BaseAddonRoute[] = [
   ),
 ];
 
-const twilioMenu: readonly BaseMenuItem[] = [
-  {
-    id: TWILIO_ID,
+const twilioMenu: MenuDeclarations = {
+  [TWILIO_ID]: {
     label: "Twilio",
     icon: "twilio-group",
-    children: [
-      {
-        id: "twilio.accounts",
-        label: "Accounts",
-        icon: "twilio-accounts",
-        route: "twilio.accounts",
-      },
-      {
-        id: "twilio.numbers",
-        label: "Numbers",
-        icon: "twilio-numbers",
-        route: "twilio.numbers",
-      },
-      {
-        id: "twilio.extensions",
-        label: "Extensions",
-        icon: "twilio-extensions",
-        route: "twilio.extensions",
-      },
-      {
-        id: "twilio.callflows",
-        label: "Call Flows",
-        icon: "twilio-callflows",
-        route: "twilio.callflows",
-      },
-      {
-        id: "twilio.callerIds",
-        label: "Caller IDs",
-        icon: "twilio-caller-ids",
-        route: "twilio.callerIds",
-      },
-      {
-        id: "twilio.sipDomains",
-        label: "SIP Domains",
-        icon: "twilio-sip-domains",
-        route: "twilio.sipDomains",
-      },
-    ],
   },
-];
+  "twilio.accounts": {
+    label: "Accounts",
+    icon: "twilio-accounts",
+    route: "twilio.accounts",
+    parent: TWILIO_ID,
+  },
+  "twilio.numbers": {
+    label: "Numbers",
+    icon: "twilio-numbers",
+    route: "twilio.numbers",
+    parent: TWILIO_ID,
+  },
+  "twilio.extensions": {
+    label: "Extensions",
+    icon: "twilio-extensions",
+    route: "twilio.extensions",
+    parent: TWILIO_ID,
+  },
+  "twilio.callflows": {
+    label: "Call Flows",
+    icon: "twilio-callflows",
+    route: "twilio.callflows",
+    parent: TWILIO_ID,
+  },
+  "twilio.callflowChoices": {
+    label: "Call Flow Choices",
+    icon: "twilio-callflows",
+    route: "twilio.callflowChoices",
+    parent: TWILIO_ID,
+  },
+  "twilio.callerIds": {
+    label: "Caller IDs",
+    icon: "twilio-caller-ids",
+    route: "twilio.callerIds",
+    parent: TWILIO_ID,
+  },
+  "twilio.sipDomains": {
+    label: "SIP Domains",
+    icon: "twilio-sip-domains",
+    route: "twilio.sipDomains",
+    parent: TWILIO_ID,
+  },
+};
 
 const twilio = defineBaseAddon({
   id: TWILIO_ID,
   routes: twilioRoutes,
   menus: twilioMenu,
-  // "Connect account" is contributed to the accounts list's resource-view
-  // actions slot (the same seam dashboards' capture action rides), scoped to
-  // the accounts model, so the authored connect verb sits where the row it
-  // creates lands — the resource is insert-disabled, the verb is the only door.
-  slots: [
-    {
-      ...resourceViewActionsSlot(ACCOUNT_MODEL),
-      id: "twilio.connect-account",
-      content: <ConnectTwilioAccountAction />,
+  containers: {
+    "connect.VoiceUser#sections": {
+      "twilio.endpoints": {
+        sequence: 20,
+        content: (
+          <Group label="Twilio phone" columns={2}>
+            <Field name="twilio_account" label="Twilio account" />
+            <Field name="twilio_username" label="Twilio username" />
+            <Field name="twilio_caller_id" label="Caller ID" />
+            <Field name="twilio_client_enabled" label="Web phone enabled" />
+            <Field name="twilio_client_priority" label="Web phone priority" />
+            <Field name="twilio_client_ring_timeout" label="Web phone ring timeout" />
+            <Field name="twilio_domain" label="SIP domain" />
+            <Field name="twilio_sip_enabled" label="SIP phone enabled" />
+            <Field name="twilio_sip_priority" label="SIP phone priority" />
+            <Field name="twilio_sip_ring_timeout" label="SIP phone ring timeout" />
+            <Field name="twilio_extension_number" label="Extension" readOnly />
+          </Group>
+        ),
+      },
     },
-  ],
-  // The web phone rides the console's right-edge drawer seam: sticky across
-  // navigation, one stripe tab. The drawer content unmounts on close, so all
-  // call state lives in the session phone engine (phone/engine.ts) and this
-  // panel is only its subscriber.
-  drawers: [
-    {
-      id: "twilio-phone",
-      edge: "right",
-      title: "Phone",
-      icon: "twilio-phone",
-      sequence: 40,
-      render: () => <PhoneDrawer />,
+    [`${ACCOUNT_MODEL}#utilities`]: {
+      "twilio.connect-account": { content: <ConnectTwilioAccountAction /> },
     },
-  ],
+    "shell#drawers-right": {
+      "twilio.phone": {
+        sequence: 40,
+        content: { title: "Phone", icon: "twilio-phone", render: () => <PhoneDrawer /> },
+      },
+    },
+  },
   i18n: { twilio: enTwilioMessages },
   icons: {
     "twilio-group": Plug,

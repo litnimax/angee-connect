@@ -21,15 +21,15 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any, ClassVar
 from urllib.parse import urljoin, urlparse
 
+from angee.integrate.errors import IntegrationError
+from angee.integrate.impl import BridgeImpl
+from angee.messaging.backends import ChannelBackend, DeliveryOutcome, ParsedMessage
 from connect.base.backends import TelephonyBackend
 from django.apps import apps
 from django.core.exceptions import ValidationError
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from rebac import system_context
 
-from angee.integrate.errors import IntegrationError
-from angee.integrate.impl import BridgeImpl
-from angee.messaging.backends import ChannelBackend, ParsedMessage
 from twilio.request_validator import RequestValidator
 from twilio.rest import Client
 
@@ -53,11 +53,25 @@ class TwilioAccountConfig(BaseModel):
     verify_requests: bool = Field(default=True, description="Validate X-Twilio-Signature on webhooks.")
     auto_sync: bool = Field(default=True, description="Push local configuration changes to Twilio.")
 
+    @field_validator("webhook_base_url")
+    @classmethod
+    def validate_webhook_base_url(cls, value: str) -> str:
+        """Only publish callbacks to a public HTTPS origin."""
+
+        value = value.strip().rstrip("/")
+        if value:
+            parsed = urlparse(value)
+            if (parsed.scheme != "https" or not parsed.hostname or parsed.username
+                    or parsed.password or parsed.query or parsed.fragment or parsed.path):
+                raise ValueError("The webhook base URL must be an HTTPS origin (https://host).")
+        return value
+
 
 class TwilioAccountBackend(BridgeImpl):
     """The one implementation behind a ``twilio.TwilioAccount`` bridge row."""
 
     key = "twilio"
+    registry_setting = "CONNECT_TWILIO_BACKEND_CLASSES"
     label = "Twilio"
     icon = "phone"
     category = "telephony"
@@ -207,7 +221,7 @@ class TwilioTelephonyBackend(TelephonyBackend):
 
     @classmethod
     def user_for_uri(cls, uri: str) -> models.Model | None:
-        """Resolve a ``sip:``/``client:`` URI against Twilio SIP domain users."""
+        """Resolve an unambiguous active endpoint, scoped to its declared domain."""
 
         value = (uri or "").strip()
         for scheme in ("sip:", "client:"):
@@ -221,11 +235,14 @@ class TwilioTelephonyBackend(TelephonyBackend):
         with system_context(reason="connect.twilio.user_for_uri"):
             candidates = voice_user_model._base_manager.filter(twilio_username=userinfo, active=True)
             if host:
-                domain_model = apps.get_model("twilio", "SipDomain")
-                subdomain = host.split(".", 1)[0]
-                if not domain_model._base_manager.filter(subdomain=subdomain).exists():
+                suffix = ".sip.twilio.com"
+                if not host.endswith(suffix):
                     return None
-            return candidates.first()
+                candidates = candidates.filter(twilio_domain__subdomain=host[:-len(suffix)])
+            else:
+                candidates = candidates.filter(twilio_domain__isnull=True)
+            matches = list(candidates[:2])
+            return matches[0] if len(matches) == 1 else None
 
 
 class TwilioMessagingConfig(BaseModel):
@@ -260,18 +277,16 @@ class TwilioMessagingBackend(ChannelBackend):
 
         return []
 
-    def deliver(self, message: Any) -> bool:
+    def deliver(self, message: Any) -> DeliveryOutcome:
         """Send one outbound message through the Twilio Messages API.
 
-        The delivery owner claims and records by the message's Angee-owned
-        ``external_id``, so this backend must never rewrite it; the vendor SID
-        lands in ``metadata["twilio_sid"]`` and the status webhook matches on
-        that fact.
+        Messaging settles the returned provider identity under its delivery
+        claim. The backend performs transport only and never saves the message.
         """
 
         config = TwilioMessagingConfig.model_validate(self.bridge.config or {})
         if not config.from_number:
-            return False
+            return DeliveryOutcome(accepted=False)
         thread_peer = ""
         if message.thread is not None and isinstance(message.thread.metadata, dict):
             # The adapter stamps the peer number into the thread's creation
@@ -280,7 +295,7 @@ class TwilioMessagingBackend(ChannelBackend):
             thread_peer = str(message.thread.metadata.get("peer", "") or "")
         recipient = str(message.metadata.get("recipient", "") or "") or thread_peer
         if not recipient:
-            return False
+            return DeliveryOutcome(accepted=False)
         body = self._outbound_text(message)
         prefix = "whatsapp:" if config.whatsapp else ""
         credential = self.bridge.credential
@@ -292,10 +307,8 @@ class TwilioMessagingBackend(ChannelBackend):
             body=body,
         )
         if getattr(result, "error_code", None):
-            return False
-        message.metadata = {**(message.metadata or {}), "twilio_sid": str(result.sid)}
-        message.save(update_fields=["metadata", "updated_at"])
-        return True
+            return DeliveryOutcome(accepted=False)
+        return DeliveryOutcome(accepted=True, provider_id=str(result.sid))
 
     @staticmethod
     def _outbound_text(message: Any) -> str:

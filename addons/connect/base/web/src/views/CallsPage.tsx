@@ -19,9 +19,9 @@ const CALL_MODEL = "connect.Call";
 const CALL_INVALIDATE = [CALL_MODEL];
 
 /**
- * The call ledger — a `ResourceList` over the read-only `connect.Call` resource.
+ * The call ledger — a `ResourceList` over the `connect.Call` resource.
  * Calls are assembled exclusively by the provider webhook verbs, so this page
- * lists and inspects; it never inserts or edits a call inline. `redial` is the
+ * edits human notes while transport facts remain read-only. `redial` is the
  * framework's derived single-id record action dispatching to the session user's
  * own voice profile. Composes `@angee/ui` only — no hand-rolled pane.
  */
@@ -30,9 +30,12 @@ export function CallsPage(): React.ReactElement {
   const [redial] = useRecordActionMutation<ActionFieldName>("redial", {
     invalidateModels: CALL_INVALIDATE,
   });
+  const [analyze] = useRecordActionMutation<ActionFieldName>("analyze_call", {
+    invalidateModels: CALL_INVALIDATE,
+  });
 
   return (
-    <ResourceList resource={CALL_MODEL} placement="inline" routed>
+    <ResourceList resource={CALL_MODEL} placement="inline" routed hideCreate>
       <List resource={CALL_MODEL}>
         <Facet field="direction" label={t("col.direction")} />
         <Facet field="status" label={t("col.status")} />
@@ -47,6 +50,9 @@ export function CallsPage(): React.ReactElement {
         <Column field="created_at" header={t("col.created")} />
       </List>
       <Form resource={CALL_MODEL}>
+        <Group label={t("form.notes")}>
+          <Field name="notes" widget="textarea" />
+        </Group>
         <Group label={t("form.details")} columns={2}>
           <Field name="caller" readOnly />
           <Field name="called" readOnly />
@@ -64,6 +70,9 @@ export function CallsPage(): React.ReactElement {
           <Field name="error_code" readOnly />
           <Field name="error_message" readOnly />
         </Group>
+        <Action
+          id="analyze" label={t("action.analyze")} run={analyze}
+        />
         <Action
           id="redial"
           label={t("action.redial")}

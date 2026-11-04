@@ -14,20 +14,28 @@ from typing import Any, cast
 
 import strawberry
 import strawberry_django
+from angee.graphql.actions import (
+    ActionResult,
+    action_guard,
+    authorized_action_target,
+    session_user,
+)
+from angee.graphql.data.hasura import hasura_model_resource
+from angee.graphql.capabilities import permissions_field
+from angee.graphql.node import AngeeNode
+from angee.graphql.relations import actor_scoped_to_one
+from angee.iam.permissions import ADMIN_PERMISSION_CLASSES
+from angee.integrate.errors import IntegrationError
 from connect.base.schema import VoiceUserType
-from connect.twilio.connect import create_twilio_account, create_twilio_messaging_channel
+from connect.twilio.connect import (
+    create_twilio_account,
+    create_twilio_messaging_channel,
+)
 from django.apps import apps
 from django.core.exceptions import ValidationError
 from django.utils import timezone
 from django.views.decorators.debug import sensitive_variables
 from strawberry import auto
-
-from angee.graphql.actions import ActionResult, action_guard, authorized_action_target
-from angee.graphql.data import hasura_model_resource
-from angee.graphql.node import AngeeNode
-from angee.graphql.relations import actor_scoped_to_one
-from angee.iam.permissions import ADMIN_PERMISSION_CLASSES, session_user
-from angee.integrate.errors import IntegrationError
 
 logger = logging.getLogger(__name__)
 
@@ -45,12 +53,14 @@ VoiceUser = apps.get_model("connect", "VoiceUser")
 class TwilioAccountType(AngeeNode):
     """One connected Twilio account."""
 
+    permissions = permissions_field(("write",))
+
     display_name: auto
     lifecycle: auto
     runtime_status: auto
     config: auto
     last_sync_completed_at: auto
-    last_sync_status: auto
+    sync_stage: auto
     created_at: auto
     updated_at: auto
 
@@ -153,6 +163,23 @@ class TwilioSipDomainType(AngeeNode):
         return cast(Any, self).domain_name
 
 
+@strawberry_django.type(VoiceUser, name="VoiceUserType", extend=True)
+class TwilioVoiceUserFields:
+    """Provider-owned endpoint configuration on the shared voice profile."""
+
+    twilio_username: auto
+    twilio_client_enabled: auto
+    twilio_client_priority: auto
+    twilio_client_ring_timeout: auto
+    twilio_sip_enabled: auto
+    twilio_sip_priority: auto
+    twilio_sip_ring_timeout: auto
+    twilio_extension_number: auto
+    twilio_account: TwilioAccountType | None = actor_scoped_to_one("twilio_account")
+    twilio_domain: TwilioSipDomainType | None = actor_scoped_to_one("twilio_domain")
+    twilio_caller_id: TwilioOutgoingCallerIdType | None = actor_scoped_to_one("twilio_caller_id")
+
+
 _ACCOUNT_RESOURCE = hasura_model_resource(
     TwilioAccountType,
     model=TwilioAccount,
@@ -244,6 +271,21 @@ class TwilioClientTokenType:
 @strawberry.type
 class ConnectTwilioMutation:
     """Console verbs for the Twilio provider."""
+
+    @strawberry.mutation
+    @sensitive_variables("api_key_secret")
+    @action_guard("Could not configure the Twilio account.")
+    def configure_twilio_voice(
+        self, info: strawberry.Info, id: strawberry.ID, webhook_base_url: str,
+        api_key_sid: str = "", api_key_secret: str = "",
+    ) -> ActionResult:
+        """Configure callbacks and optionally replace the web phone signing key."""
+
+        account = authorized_action_target(info, TwilioAccount, id, "write")
+        account.configure_voice(
+            webhook_base_url=webhook_base_url, api_key_sid=api_key_sid, api_key_secret=api_key_secret,
+        )
+        return ActionResult(ok=True, message="Voice settings saved. Provision the voice application and sync the account.")
 
     @strawberry.mutation(permission_classes=ADMIN_PERMISSION_CLASSES)
     @sensitive_variables("auth_token", "api_key_secret")
@@ -384,6 +426,7 @@ _NODES = (
 
 schemas = {
     "console": {
+        "type_extensions": [TwilioVoiceUserFields],
         "query": [resource.query for resource in _RESOURCES],
         "mutation": [
             *[resource.mutation for resource in _RESOURCES],

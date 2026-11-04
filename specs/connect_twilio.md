@@ -8,16 +8,17 @@ composing `connect.base` (call ledger + seams) and the Angee substrate
 ## Addon identity
 
 - Addon `connect.twilio`, Django label `twilio`.
-- `depends_on = ["connect.base", "angee.integrate", "angee.messaging",
-  "angee.parties"]`; `dependencies = ["twilio>=9"]` (official SDK — REST
+- Angee 3 distribution `connect-twilio` requires `connect-base` and the framework
+  distributions declared in `addons/connect/twilio/pyproject.toml`. Its generated
+  `angee.addons` entry point is `connect.twilio`; `twilio>=9` is the official SDK — REST
   client, TwiML builders, webhook `RequestValidator`; the vendor-SDK
-  precedent is `slack-sdk`).
+  precedent is `slack-sdk`.
 
 ## The account — `twilio.TwilioAccount`
 
 The Odoo source kept Twilio credentials on the settings singleton; the Angee
 owner for a vendor connection is `integrate.Integration`. `TwilioAccount` is
-an MTI child (`extends = "integrate.Integration"`, `runtime = True`)
+an MTI child (`inherits="integrate.Integration"`)
 composing `integrate.Bridge`:
 
 - Credential: `integrate.Credential` kind `basic_auth`
@@ -32,9 +33,11 @@ composing `integrate.Bridge`:
 - `backend_class` — `ImplClassField` over
   `CONNECT_TWILIO_BACKEND_CLASSES` (single `twilio` key; the registry shape
   keeps the impl swappable in tests).
-- `Bridge.sync()` reconciles Twilio state in order: applications → numbers →
-  outgoing caller IDs (→ SIP domains, WhatsApp senders in later stages),
-  driven by the poll scheduler or the console verb.
+- `Bridge.sync()` reconciles numbers, outgoing caller IDs and SIP domains,
+  driven by the poll scheduler or the console Sync action. The account uses
+  `IntegrationManager` so the scheduler retains concrete-kind and due-work
+  scopes. Voice application
+  provisioning is an explicit idempotent account action.
 - Inbound webhooks ride the `Bridge.verify_webhook` / `dispatch_inbound`
   seam: the addon's `urls.py` views resolve the account, verify the
   `X-Twilio-Signature` (validator over the **form body only** — the source's
@@ -52,18 +55,29 @@ gate on the account's read/write plus const admin.
 | `twilio.Number` | Inbound DID | `phone_number`, `friendly_name`, `external_id` (SID), destination (`StateField` `user`/`callflow` + matching FK; a raw-TwiML destination is staged with the TwiML-app follow-up), `is_ignored`; webhook URLs pushed to Twilio on sync; `route_call()` renders the destination's TwiML |
 | `twilio.Extension` | Internal extension plan | `number` (unique per account), destination (`VoiceUser` / `Callflow`); `render()` delegates to the destination and its save stamps the owner's denormalized `twilio_extension_number` |
 | `twilio.Callflow` + `twilio.CallflowChoice` | IVR | prompt/say fields, `language`/`voice`, gather config (input type, timeout, digits, hints), choices (digits/speech → extension), `ring_users`, voicemail fallback; `render()` emits `<Gather>`/`<Say>`/`<Dial>`; `gather_action()` routes DTMF/speech input |
-| `twilio.OutgoingCallerId` | Outbound caller IDs | `number` (E.164, unique), `kind` (`verified_callerid` / `owned_number`), `status`, `is_default` (single default; verified-only for caller-id kind), Twilio validation flow (US1 only) + status webhook; sync covers both Twilio lists |
-| `twilio.TwimlApp` | Twilio Application | **staged** with the softphone follow-up (numbers and gathers point their URLs straight at this addon's webhooks, so v1 needs no Application rows). The source's `twipy` (exec of stored Python) is **dropped deliberately** — arbitrary server-side exec is not a portable contract; `model_method` routing becomes ordinary view dispatch |
+| `twilio.OutgoingCallerId` | Outbound caller IDs | `number` (E.164, unique), `kind` (`verified` / `owned_number`), `status`, `is_default` (single default; verified-only for caller-id kind), Twilio validation flow (US1 only) + status webhook; sync covers both Twilio lists |
+| Voice application on `twilio.TwilioAccount` | Voice SDK outgoing routing | `voice_app_external_id` stores the SDK application SID; provisioning creates or updates the application callbacks without a parallel application table. The source's `twipy` (exec of stored Python) is **dropped deliberately** — arbitrary server-side exec is not a portable contract; `model_method` routing becomes ordinary view dispatch |
 | `twilio.SipDomain` | SIP domain | imported by sync (subdomain, SID) so registered endpoints route and client identities resolve; `route_call()` dials extensions or external numbers with the calling agent's caller ID. Domain/credential **provisioning** against Twilio is a staged follow-up |
 | Ring order per user | — no table | The order derives from the `VoiceUser` donor fields (client/sip priorities, voicemail last) and the `<Dial action>` URL carries the walk position (`?step=N`), so there is no step table and no per-call walk state — one mechanism for the ledger and pre-ledger paths alike |
 
-`VoiceUser` gains Twilio fields through an `extends = "connect.VoiceUser"`
+`VoiceUser` gains Twilio fields through an `extends="connect.VoiceUser"`
 donor: `twilio_extension` (FK), `twilio_extension_number` (denormalized),
 `twilio_caller_id` (FK OutgoingCallerId), SIP/web-phone toggles
 (`sip_enabled`, `client_enabled`, priorities, ring timeouts), `username`,
 `domain` (FK SipDomain), `whatsapp_sender` (staged). The caller-ID fallback
-chain (extension → own caller ID → default caller ID → client identity —
-never empty) is a `VoiceUser` donor method.
+chain (own caller ID → account default → extension → client identity) is a
+`VoiceUser` donor method. A browser phone requires an alphanumeric username;
+a SIP endpoint additionally requires a SIP domain. Existing domain-qualified
+client identities are preserved, while browser-only profiles use the username.
+
+The Voice User form admits the shared `user` relation at creation and locks it
+afterwards. Twilio contributes its endpoint fields through
+`connect.VoiceUser#sections` and native GraphQL type extensions; base remains
+provider-agnostic. The account UI exposes Configure voice, Provision voice
+application and Sync. Configuration accepts only an HTTPS webhook origin,
+validates SK API key pairs, preserves the encrypted key when replacement fields
+are blank, and never projects the signing secret. Call Flow Choices has its own
+menu entry. Imported numbers/SIP domains and ledger records have no New action.
 
 ## Voice flows
 
@@ -95,14 +109,16 @@ never empty) is a `VoiceUser` donor method.
 ## Messaging (SMS / WhatsApp)
 
 No message models here. The addon contributes
-`TwilioMessagingChannelBackend(ChannelBackend)` registered as
+`TwilioMessagingBackend(ChannelBackend)` registered as
 `ANGEE_CHANNEL_BACKEND_CLASSES.twilio`:
 
 - A messaging `Channel` row (kind `twilio`) is connected per sending number
   (config: `from_number`, WhatsApp on/off), reusing the account's credential.
 - **Outbound**: `Message.deliver()` → `backend.deliver(message)` →
   `client.messages.create(...)` (WhatsApp first when the thread is WhatsApp,
-  the `whatsapp:` prefix convention preserved).
+  the `whatsapp:` prefix convention preserved). The backend returns a native
+  `DeliveryOutcome`; messaging settles the provider SID as `external_id` under
+  its delivery claim. The transport never writes message status or identity.
 - **Inbound**: `POST /twilio/sms/<account>` → signature check → map to
   `ParsedMessage` (platform `phone`/`whatsapp`) →
   `Message.objects.ingest([...], channel=...)`. Thread resolution, partner
@@ -112,7 +128,8 @@ No message models here. The addon contributes
   delivery reads its recipient from that fact. MMS media download is staged
   (it needs the account credential fetch path).
 - **Status**: `POST /twilio/sms-status/<account>` updates the delivered
-  message's status through the messaging owner.
+  message's status by provider `external_id`, scoped to the verified account's
+  credential. A callback from another account cannot change it.
 
 WhatsApp senders and content templates (Twilio Content API) are a staged
 follow-up on the same account row; they extend the messaging channel config,
@@ -157,3 +174,26 @@ manager verbs with `system_context`.
 - WhatsApp senders, content templates, WhatsApp voice calling; MMS media
   download on inbound messages.
 - Call price fetching, transfer verbs, `twipy` (dropped, not deferred).
+
+## Compact browser phone
+
+The handset uses the drawer width, keeps number entry and call controls at the
+top, and collapses the optional DTMF keypad. Call history and personal favorite
+numbers occupy the remaining space through `@connect/base`'s phone workspace.
+Favorites seed their number from the dial field; saved entries and historical
+calls offer dialing actions. No outgoing call occurs on selection alone.
+The history's Caller and Called cells also show a dial icon beside numeric
+phone numbers and extensions. Each icon calls its own cell's number without
+opening the record and is disabled while the phone cannot place a call.
+
+The SDK engine publishes its current CallSid (also refreshed on accept), and an
+authorized `call_legs` query maps it to a ledger call. The drawer selects that
+call for notes/analysis and refreshes while waiting for webhook assembly. A
+second click while the SDK is connecting cannot create another outgoing call.
+History and favorites stay usable when web-phone configuration is unavailable.
+
+External browser/SIP calls honor the calling Voice User's `record_calls` flag:
+`Dial` records both channels from answer and sends the completed-recording
+callback to the account's existing recording webhook. With recording disabled,
+no recording attributes or callbacks are emitted. This is independent of the
+API-originated click-to-call path, whose parent call already owns recording.

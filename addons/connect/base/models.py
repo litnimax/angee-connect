@@ -17,9 +17,19 @@ webhook identity is a service principal, and read access is granted through the
 
 from __future__ import annotations
 
+import base64
 import re
 from typing import Any
 
+from angee.base.fields.implementation import ImplClassField
+from angee.base.fields.state import StateField
+from angee.base.managers import AngeeManager
+from angee.base.models.audit import AuditMixin
+from angee.base.models.base import AngeeModel
+from angee.base.models.identity import SqidMixin
+from angee.base.querysets import AngeeQuerySet
+from angee.messaging.models import ThreadedModelMixin
+from angee.integrate.http import HttpClient
 from connect.base.backends import LegEvent, TelephonyBackend
 from django.conf import settings
 from django.core.exceptions import ValidationError
@@ -27,11 +37,31 @@ from django.db import IntegrityError, models, transaction
 from rebac import RelationshipTuple, system_context, to_object_ref, write_relationships
 from rebac.actors import to_subject_ref
 
-from angee.base.fields import StateField
-from angee.base.impl import ImplClassField
-from angee.base.mixins import AuditMixin, SqidMixin
-from angee.base.models import AngeeManager, AngeeModel, AngeeQuerySet
-from angee.messaging.models import ThreadedModelMixin
+
+class ConnectSettings(SqidMixin, AuditMixin, AngeeModel, concrete=True):
+    """One administrator-managed policy for automatic recorded-call analysis."""
+
+    sqid_prefix = "cst_"
+    singleton = models.PositiveSmallIntegerField(default=1, unique=True, editable=False)
+    enable_transcription = models.BooleanField(default=True)
+    enable_summary = models.BooleanField(default=True)
+    summary_prompt = models.TextField(default="Summarize the call in speaker's language")
+
+    class Meta:
+        abstract = True
+        verbose_name_plural = "Connect settings"
+        rebac_resource_type = "connect/settings"
+        constraints = [models.CheckConstraint(condition=models.Q(singleton=1), name="connect_settings_singleton")]
+
+    def __str__(self) -> str:
+        return "Connect Settings"
+
+    @classmethod
+    def current(cls) -> Any:
+        """Read the shared processing policy, creating defaults on first use."""
+        with system_context(reason="connect.settings.current"):
+            policy, _ = cls.objects.get_or_create(singleton=1)
+        return policy
 
 
 class CallStatus(models.TextChoices):
@@ -71,8 +101,11 @@ class CallMedium(models.TextChoices):
     WHATSAPP = "whatsapp", "WhatsApp"
 
 
-_URI_RE = re.compile(r"^(?:(?P<scheme>sip|client):)?(?P<user>[^@:;]+)@(?P<host>[^;?]+)", re.IGNORECASE)
-"""Endpoint URI shape providers report for agent legs, with or without a scheme."""
+_URI_RE = re.compile(
+    r"^(?=(?:sip:|client:|[^@:;?]+@))(?:(?:sip|client):)?(?P<user>[^@:;?]+)(?:@(?P<host>[^;?]+))?",
+    re.IGNORECASE,
+)
+"""Agent URIs require a scheme or host; browser identities may omit the host."""
 
 _WHATSAPP_PREFIX = "whatsapp:"
 
@@ -117,16 +150,15 @@ class VoiceUserManager(AngeeManager.from_queryset(VoiceUserQuerySet)):  # type: 
         return None
 
 
-class VoiceUser(SqidMixin, AuditMixin, AngeeModel):
+class VoiceUser(SqidMixin, AuditMixin, AngeeModel, concrete=True):
     """Per-agent voice profile: call preferences plus the provider selection.
 
     One row per platform user. Provider-specific endpoint facts (extension,
     SIP flags, caller IDs, domains) are contributed by provider addons through
-    ``extends = "connect.VoiceUser"`` same-row donors; this core owns only the
+    ``extends="connect.VoiceUser"`` same-row donors; this core owns only the
     provider-neutral preferences and the ``originate_backend`` dispatch choice.
     """
 
-    runtime = True
     sqid_prefix = "vus_"
 
     user = models.OneToOneField(
@@ -146,7 +178,6 @@ class VoiceUser(SqidMixin, AuditMixin, AngeeModel):
     active = models.BooleanField(default=True)
     originate_backend = ImplClassField(
         base_class=TelephonyBackend,
-        registry_setting="CONNECT_TELEPHONY_BACKEND_CLASSES",
         default="none",
     )
     """Which provider handles this user's click-to-call."""
@@ -159,7 +190,6 @@ class VoiceUser(SqidMixin, AuditMixin, AngeeModel):
         abstract = True
         ordering = ("sqid",)
         rebac_resource_type = "connect/voiceuser"
-        rebac_id_attr = "sqid"
 
     def __str__(self) -> str:
         """Return the owning user's readable identity."""
@@ -170,14 +200,14 @@ class VoiceUser(SqidMixin, AuditMixin, AngeeModel):
     def backend(self) -> TelephonyBackend:
         """Return this user's selected telephony backend, bound to this row."""
 
-        backend_class = self.resolve_impl("originate_backend")
+        backend_class = self.get_originate_backend_impl()
         return backend_class(self)
 
     @classmethod
     def telephony_backend_classes(cls) -> tuple[type[TelephonyBackend], ...]:
         """Return every registered provider backend class, in key order."""
 
-        field = cls.impl_field("originate_backend")
+        field = cls._meta.get_field("originate_backend")
         return tuple(field.resolve_class(key) for key in field.registered_keys())
 
     @classmethod
@@ -233,7 +263,7 @@ class CallManager(AngeeManager.from_queryset(CallQuerySet)):  # type: ignore[mis
         callers are service principals and the row plus its REBAC participant
         grants commit together. The rules, preserved from the source platform:
 
-        - the first leg creates the call and fixes its ``direction``; a leg
+        - the first leg creates the call and determines its ``direction``; a leg
           whose parent already has a call attaches to it, flipping the call to
           ``internal`` when both sides resolve to voice users;
         - ``status`` follows the newest leg, ``duration`` the first leg;
@@ -271,6 +301,8 @@ class CallManager(AngeeManager.from_queryset(CallQuerySet)):  # type: ignore[mis
                 # Backfill: a webhook-first race can create the call before the
                 # originator's leg event carries its voice-user hint.
                 call.caller_voice_user_id = first.caller_voice_user_id
+                if first.caller_voice_user_id is not None and call.direction != Call.CallDirection.INTERNAL:
+                    call.direction = self._derive_direction(first)
             if call.partner_id is None:
                 partner_id = next((row.partner_id for row in legs if row.partner_id), None)
                 call.partner_id = partner_id
@@ -362,7 +394,7 @@ class CallManager(AngeeManager.from_queryset(CallQuerySet)):  # type: ignore[mis
         )
 
 
-class Call(SqidMixin, AuditMixin, ThreadedModelMixin, AngeeModel):
+class Call(SqidMixin, AuditMixin, ThreadedModelMixin, AngeeModel, concrete=True):
     """One logical call assembled from its provider legs.
 
     The user-facing ledger row: direction, endpoints, the resolved partner,
@@ -371,7 +403,6 @@ class Call(SqidMixin, AuditMixin, ThreadedModelMixin, AngeeModel):
     is owned by :meth:`CallManager.record_leg_event`.
     """
 
-    runtime = True
     sqid_prefix = "call_"
     thread_create_log = False
     """Ledger rows arrive from webhooks; the call log note is the creation story."""
@@ -420,6 +451,7 @@ class Call(SqidMixin, AuditMixin, ThreadedModelMixin, AngeeModel):
     voicemail_duration = models.PositiveIntegerField(default=0)
     transcript = models.TextField(blank=True, default="")
     summary = models.TextField(blank=True, default="")
+    notes = models.TextField(blank=True, default="", help_text="Human notes; never overwritten by call analysis.")
     has_error = models.BooleanField(default=False)
     error_code = models.CharField(max_length=64, blank=True, default="")
     error_message = models.TextField(blank=True, default="")
@@ -432,7 +464,6 @@ class Call(SqidMixin, AuditMixin, ThreadedModelMixin, AngeeModel):
         abstract = True
         ordering = ("-created_at", "sqid")
         rebac_resource_type = "connect/call"
-        rebac_id_attr = "sqid"
 
     def __str__(self) -> str:
         """Return a readable call label for Django displays."""
@@ -486,6 +517,52 @@ class Call(SqidMixin, AuditMixin, ThreadedModelMixin, AngeeModel):
 
         number = self.caller if self.direction == self.CallDirection.INCOMING else self.called
         return voice_user.originate(number, partner=self.partner, whatsapp=self.medium == CallMedium.WHATSAPP)
+
+    def request_analysis(self) -> int:
+        """Queue recorded audio after the caller's call-write authorization."""
+        with system_context(reason="connect.call.request_analysis"):
+            recordings = list(self.recordings.exclude(media_url=""))
+            for recording in recordings:
+                recording.request_analysis()
+        return len(recordings)
+
+
+class FavoriteNumber(SqidMixin, AuditMixin, AngeeModel, concrete=True):
+    """A personal named dialing shortcut; AuditMixin owns its creator."""
+
+    sqid_prefix = "fav_"
+    name = models.CharField(max_length=128)
+    number = models.CharField(max_length=64)
+
+    class Meta:
+        abstract = True
+        ordering = ("name", "sqid")
+        rebac_resource_type = "connect/favoritenumber"
+        constraints = [
+            models.UniqueConstraint(fields=("created_by", "number"), name="connect_favorite_creator_number"),
+        ]
+
+    def __str__(self) -> str:
+        return self.name
+
+    def clean(self) -> None:
+        """Keep extensions dialable and normalize external numbers with parties."""
+        super().clean()
+        self.name = self.name.strip()
+        number = self.number.strip()
+        if not self.name:
+            raise ValidationError({"name": "A name is required."})
+        if not re.fullmatch(r"\+?[0-9 ()\-\.]+", number):
+            raise ValidationError({"number": "Enter a phone number or extension."})
+        handle = self._meta.apps.get_model("parties", "Handle")
+        self.number = handle.normalize_value(handle.Platform.PHONE, number)
+        if not self.number:
+            raise ValidationError({"number": "Enter a phone number or extension."})
+
+    def save(self, *args: Any, **kwargs: Any) -> None:
+        """Normalize shortcuts on ORM writes as well as on form validation."""
+        self.clean()
+        super().save(*args, **kwargs)
 
 
 class CallLegQuerySet(AngeeQuerySet[Any]):
@@ -623,7 +700,7 @@ class CallLegManager(AngeeManager.from_queryset(CallLegQuerySet)):  # type: igno
         return self.model.partner_for_number(number, medium=leg.medium)
 
 
-class CallLeg(SqidMixin, AuditMixin, AngeeModel):
+class CallLeg(SqidMixin, AuditMixin, AngeeModel, concrete=True):
     """One provider leg of a call — the raw transport-level record.
 
     ``external_id`` is the provider's own leg identifier, unique within the
@@ -632,7 +709,6 @@ class CallLeg(SqidMixin, AuditMixin, AngeeModel):
     the parsed numbers for search and partner matching.
     """
 
-    runtime = True
     sqid_prefix = "leg_"
 
     class TechnicalDirection(models.TextChoices):
@@ -718,7 +794,6 @@ class CallLeg(SqidMixin, AuditMixin, AngeeModel):
         abstract = True
         ordering = ("-created_at", "sqid")
         rebac_resource_type = "connect/callleg"
-        rebac_id_attr = "sqid"
         constraints = (
             models.UniqueConstraint(
                 fields=("account", "external_id"),
@@ -823,7 +898,11 @@ class RecordingManager(AngeeManager.from_queryset(RecordingQuerySet)):  # type: 
         ``CONNECT_TRANSCRIPTION_BACKEND`` is the ``none`` null object.
         """
 
-        pending = str(getattr(settings, "CONNECT_TRANSCRIPTION_BACKEND", "none")) != "none"
+        policy = self.model._meta.apps.get_model("connect", "ConnectSettings").current()
+        pending = (
+            str(getattr(settings, "CONNECT_TRANSCRIPTION_BACKEND", "none")) != "none"
+            and (policy.enable_transcription or policy.enable_summary)
+        )
         with system_context(reason="connect.recording.register"), transaction.atomic():
             source = str(values.get("source", "") or "")
             external_id = str(values.get("external_id", "") or "")
@@ -845,10 +924,12 @@ class RecordingManager(AngeeManager.from_queryset(RecordingQuerySet)):  # type: 
                     return existing
             recording = self.model(transcription_pending=pending, **values)
             recording.save()
+            if pending:
+                recording.dispatch_analysis()
         return recording
 
 
-class Recording(SqidMixin, AuditMixin, AngeeModel):
+class Recording(SqidMixin, AuditMixin, AngeeModel, concrete=True):
     """Call audio plus its analysis.
 
     Audio is referenced by provider URL (fetched through the authenticated
@@ -857,7 +938,6 @@ class Recording(SqidMixin, AuditMixin, AngeeModel):
     recording deletion.
     """
 
-    runtime = True
     sqid_prefix = "rec_"
 
     call = models.ForeignKey(
@@ -893,6 +973,8 @@ class Recording(SqidMixin, AuditMixin, AngeeModel):
     transcript = models.TextField(blank=True, default="")
     summary = models.TextField(blank=True, default="")
     transcription_pending = models.BooleanField(default=False)
+    summary_pending = models.BooleanField(default=False)
+    """An explicit summary request, independent of the automatic switches."""
     transcription_error = models.CharField(max_length=512, blank=True, default="")
 
     objects = RecordingManager()
@@ -903,7 +985,6 @@ class Recording(SqidMixin, AuditMixin, AngeeModel):
         abstract = True
         ordering = ("-created_at", "sqid")
         rebac_resource_type = "connect/recording"
-        rebac_id_attr = "sqid"
         constraints = (
             # One row per provider recording; blank ids (manually attached
             # audio) stay unconstrained.
@@ -919,6 +1000,53 @@ class Recording(SqidMixin, AuditMixin, AngeeModel):
 
         return self.external_id or self.sqid
 
+    @property
+    def audio_url(self) -> str:
+        """Session-authorized playback URL; provider credentials stay server-side."""
+        from django.urls import reverse
+
+        return reverse("connect_recording_audio", kwargs={"sqid": self.sqid}) if self.media_url else ""
+
+    def dispatch_analysis(self) -> None:
+        """Wake the worker after commit; periodic draining recovers broker outages."""
+        from connect.base.tasks import transcribe_recordings
+
+        transaction.on_commit(lambda: transcribe_recordings.delay(), robust=True)
+
+    def request_analysis(self) -> None:
+        """Queue a manual summary, retaining any previously paid transcript."""
+        if str(getattr(settings, "CONNECT_TRANSCRIPTION_BACKEND", "none")) == "none":
+            raise ValidationError("Call analysis is not configured. Enable a transcription backend in the stack settings.")
+        if not self.media_url and not self.transcript:
+            raise ValidationError("This recording has no audio or transcript to summarize.")
+        with system_context(reason="connect.recording.request_analysis"), transaction.atomic():
+            self.transcription_pending = True
+            self.summary_pending = True
+            self.transcription_error = ""
+            self.save(update_fields=["transcription_pending", "summary_pending", "transcription_error", "updated_at"])
+            self.dispatch_analysis()
+
+    def download_audio(self, *, cap: int = 50 * 1024 * 1024) -> bytes:
+        """Fetch bounded audio through integrate's pinned HTTP client and provider auth."""
+
+        if not self.media_url:
+            raise ValidationError("This recording has no audio URL.")
+        headers: dict[str, str] = {}
+        account = self.leg.account if self.leg is not None else None
+        voice_user = self._meta.apps.get_model("connect", "VoiceUser")
+        for backend in voice_user.telephony_backend_classes():
+            auth = backend.media_auth(self.media_url, account=account)
+            if auth is not None:
+                token = base64.b64encode(f"{auth[0]}:{auth[1]}".encode()).decode("ascii")
+                headers["Authorization"] = f"Basic {token}"
+                break
+        content = HttpClient().download_capped(
+            self.media_url, cap=cap, headers=headers or None, follow_redirects=True,
+        )
+        if content is None:
+            raise ValidationError("Recording download failed or exceeded the audio size limit.")
+        return content
+
     def set_analysis(self, transcript: str, summary: str, *, error: str = "") -> None:
         """Store analysis, clear the queue flag, and sync the call's durable copy.
 
@@ -930,12 +1058,14 @@ class Recording(SqidMixin, AuditMixin, AngeeModel):
         self.summary = summary
         self.transcription_error = error
         self.transcription_pending = False
+        self.summary_pending = False
         self.save(
             update_fields=[
                 "transcript",
                 "summary",
                 "transcription_error",
                 "transcription_pending",
+                "summary_pending",
                 "updated_at",
             ]
         )

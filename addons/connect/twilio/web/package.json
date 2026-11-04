@@ -12,6 +12,7 @@
     "test:watch": "vitest"
   },
   "dependencies": {
+    "@connect/base": "workspace:*",
     "@angee/app": "workspace:*",
     "@angee/metadata": "workspace:*",
     "@angee/refine": "workspace:*",

@@ -2,16 +2,22 @@ import {
   defineBaseAddon,
   resourcePageRoutes,
   type BaseAddonRoute,
+  type MenuDeclarations,
 } from "@angee/app";
-import type { BaseMenuItem } from "@angee/ui";
 import { lazyRouteComponent } from "@tanstack/react-router";
-import { Disc, Phone, PhoneCall, PhoneOutgoing, Users } from "lucide-react";
+import { Disc, Phone, PhoneCall, PhoneOutgoing, Settings, Users } from "lucide-react";
 
 import { enConnectMessages } from "./i18n";
+import { recordingAudioWidget } from "./widgets/recordingAudio";
 
 const CONNECT_ID = "connect";
 
 const connectRoutes: readonly BaseAddonRoute[] = [
+  {
+    name: "connect.settings",
+    path: "/connect/settings",
+    component: lazyRouteComponent(() => import("./views/ConnectSettingsPage"), "ConnectSettingsPage"),
+  },
   ...resourcePageRoutes(
     "connect.calls",
     "/connect/calls",
@@ -35,38 +41,42 @@ const connectRoutes: readonly BaseAddonRoute[] = [
   ),
 ];
 
-const connectMenu: readonly BaseMenuItem[] = [
-  {
-    id: CONNECT_ID,
+const connectMenu: MenuDeclarations = {
+  [CONNECT_ID]: {
     label: "Connect",
     icon: "connect-group",
-    children: [
-      {
-        id: "connect.calls",
-        label: "Calls",
-        icon: "connect-calls",
-        route: "connect.calls",
-      },
-      {
-        id: "connect.recordings",
-        label: "Recordings",
-        icon: "connect-recordings",
-        route: "connect.recordings",
-      },
-      {
-        id: "connect.voiceUsers",
-        label: "Voice Users",
-        icon: "connect-voice-users",
-        route: "connect.voiceUsers",
-      },
-    ],
   },
-];
+  "connect.calls": {
+    label: "Calls",
+    icon: "connect-calls",
+    route: "connect.calls",
+    parent: CONNECT_ID,
+  },
+  "connect.recordings": {
+    label: "Recordings",
+    icon: "connect-recordings",
+    route: "connect.recordings",
+    parent: CONNECT_ID,
+  },
+  "connect.voiceUsers": {
+    label: "Voice Users",
+    icon: "connect-voice-users",
+    route: "connect.voiceUsers",
+    parent: CONNECT_ID,
+  },
+  "connect.settings": {
+    label: "Connect Settings",
+    icon: "connect-settings",
+    route: "connect.settings",
+    parent: CONNECT_ID,
+  },
+};
 
 const connect = defineBaseAddon({
   id: CONNECT_ID,
   routes: connectRoutes,
   menus: connectMenu,
+  widgets: { "connect-recording-audio": recordingAudioWidget },
   i18n: { connect: enConnectMessages },
   icons: {
     "connect-group": Phone,
@@ -74,7 +84,10 @@ const connect = defineBaseAddon({
     "connect-recordings": Disc,
     "connect-voice-users": Users,
     "connect-redial": PhoneOutgoing,
+    "connect-settings": Settings,
   },
 });
 
 export default connect;
+
+export { PhoneWorkspace } from "./PhoneWorkspace";

@@ -1,0 +1,12 @@
+build-system = { requires = ["hatch-angee>=1.1,<2"], build-backend = "hatch_angee" }
+
+[project]
+name = "connect-agents"
+version = "1.0.0"
+requires-python = ">=3.14"
+description = "Call analysis through the Angee inference catalogue and integration credentials."
+dependencies = ["connect-base>=1,<2", "angee-agents-integrate-openai>=3,<4"]
+dynamic = ["entry-points"]
+
+[tool.angee.platform]
+category = "Integration"

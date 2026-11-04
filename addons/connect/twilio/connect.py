@@ -40,10 +40,9 @@ def create_twilio_account(
     display_name = str(name).strip() or "Twilio"
     if not sid or not token:
         raise ValueError("A Twilio Account SID and Auth Token are required.")
-    key_sid = str(api_key_sid).strip()
-    key_secret = str(api_key_secret).strip()
-    if bool(key_sid) != bool(key_secret):
-        raise ValueError("A Twilio API key needs both its SID and its secret.")
+    account_model = apps.get_model("twilio", "TwilioAccount")
+    key_sid, key_secret = account_model.validate_api_key(api_key_sid, api_key_secret)
+    config = TwilioAccountBackend.normalize_config({"webhook_base_url": webhook_base_url})
 
     # The SDK call stays outside system_context and any transaction: failed
     # auth must leave no credential/account rows and hold no database lock.
@@ -54,11 +53,7 @@ def create_twilio_account(
         raise ValueError("Twilio rejected the Account SID or Auth Token.") from error
 
     credential_model = apps.get_model("integrate", "Credential")
-    account_model = apps.get_model("twilio", "TwilioAccount")
     vendor_model = apps.get_model("integrate", "Vendor")
-    config: dict[str, Any] = {}
-    if webhook_base_url:
-        config["webhook_base_url"] = str(webhook_base_url).strip()
     with system_context(reason="connect.twilio.create_account"), transaction.atomic():
         credential = credential_model.objects.create_local_credential(
             user,

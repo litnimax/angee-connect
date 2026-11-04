@@ -14,7 +14,7 @@ const NUMBER_MODEL = "twilio.Number";
 export function NumbersPage(): React.ReactElement {
   const t = useTwilioT();
   return (
-    <ResourceList resource={NUMBER_MODEL} placement="inline" routed>
+    <ResourceList resource={NUMBER_MODEL} placement="inline" routed hideCreate>
       <List resource={NUMBER_MODEL}>
         <Facet field="destination" label={t("col.destination")} />
         <Facet field="is_ignored" label={t("col.ignored")} />

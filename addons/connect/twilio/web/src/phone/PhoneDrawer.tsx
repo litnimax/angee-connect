@@ -1,7 +1,9 @@
 import * as React from "react";
-import { Badge, Button, Glyph, Input, cn, useAuthoredResourceMutation } from "@angee/ui";
+import { Chip, Button, Glyph, Input, cn, useAuthoredResourceMutation } from "@angee/ui";
+import { useAuthoredQuery } from "@angee/refine";
+import { PhoneWorkspace } from "@connect/base";
 
-import { TwilioClientTokenDocument } from "../documents.console";
+import { PhoneCallDocument, TwilioClientTokenDocument } from "../documents.console";
 import { useTwilioT } from "../i18n";
 import { phoneEngine, type PhoneStatus, type PhoneToken } from "./engine";
 import { usePhone } from "./usePhone";
@@ -20,8 +22,8 @@ const STATUS_TONE: Record<PhoneStatus, "neutral" | "brand" | "success" | "warnin
 };
 
 /**
- * The web phone — a compact handset card centered in the console's right
- * drawer over the session phone engine.
+ * The web phone: a compact handset and shared ledger/favorites workspace in
+ * the console's right drawer over the session phone engine.
  *
  * The drawer content unmounts on close, so this component owns no call state:
  * it starts the engine once (the open click doubles as the user gesture
@@ -34,6 +36,11 @@ export function PhoneDrawer(): React.ReactElement {
   const state = usePhone();
   const [dialed, setDialed] = React.useState("");
   const [mint] = useAuthoredResourceMutation(TwilioClientTokenDocument, {});
+  const [keypad, setKeypad] = React.useState(false);
+  const ledger = useAuthoredQuery(PhoneCallDocument, { externalId: state.callSid }, {
+    enabled: Boolean(state.callSid), models: ["connect.CallLeg"],
+    refetchInterval: state.callSid ? 3000 : false,
+  });
 
   const fetchToken = React.useCallback(async (): Promise<PhoneToken> => {
     const data = await mint({});
@@ -51,16 +58,6 @@ export function PhoneDrawer(): React.ReactElement {
     void phoneEngine.ensureStarted(fetchToken);
   }, [fetchToken]);
 
-  if (state.status === "unavailable") {
-    return (
-      <div className="flex flex-col items-center gap-2 px-6 py-10 text-center">
-        <Glyph decorative name="twilio-phone" className="size-6 text-fg-subtle" />
-        <div className="text-sm font-medium text-fg-2">{t("phone.status.unavailable")}</div>
-        <div className="text-xs text-fg-muted">{state.message}</div>
-      </div>
-    );
-  }
-
   const inCall = state.status === "active";
   const dialing = state.status === "dialing";
   const ringing = state.status === "incoming";
@@ -75,16 +72,16 @@ export function PhoneDrawer(): React.ReactElement {
   };
 
   return (
-    <div className="flex justify-center px-4 py-5">
-      <div className="flex w-64 flex-col gap-4">
+    <div className="flex h-full flex-col overflow-y-auto">
+      <div className="flex flex-col gap-3 border-b border-border p-4">
         <div className="flex items-center justify-between gap-2">
-          <Badge shape="pill" tone={STATUS_TONE[state.status]}>
+          <Chip shape="pill" tone={STATUS_TONE[state.status]}>
             {t(`phone.status.${state.status}`)}
-          </Badge>
+          </Chip>
           {state.recordCalls && inCall ? (
-            <Badge shape="pill" tone="danger">
+            <Chip shape="pill" tone="danger">
               {t("phone.recording")}
-            </Badge>
+            </Chip>
           ) : (
             <span className="min-w-0 truncate text-2xs text-fg-subtle">{state.identity}</span>
           )}
@@ -109,17 +106,24 @@ export function PhoneDrawer(): React.ReactElement {
               value={dialed}
               onChange={(event) => setDialed(event.target.value)}
               placeholder={t("phone.dialPlaceholder")}
+              aria-label={t("phone.dialPlaceholder")}
+              onKeyDown={(event) => {
+                if (event.key === "Enter" && ready && dialed.trim()) void phoneEngine.connect(dialed);
+              }}
               disabled={!ready}
               className="h-9 border-0 bg-transparent text-center text-base font-medium tracking-wide shadow-none focus-visible:ring-0"
             />
           )}
         </div>
 
-        {state.message && state.status === "error" ? (
+        {state.message && (state.status === "error" || state.status === "unavailable") ? (
           <div className="text-center text-xs text-danger">{state.message}</div>
         ) : null}
 
-        <div className={cn("grid grid-cols-3 gap-1.5", ringing && "hidden")}>
+        <Button type="button" variant="ghost" size="sm" aria-expanded={keypad} onClick={() => setKeypad(!keypad)}>
+          {t("phone.keypad")}
+        </Button>
+        <div className={cn("grid grid-cols-3 gap-1.5", (!keypad || ringing) && "hidden")}>
           {KEYPAD.map((key) => (
             <Button
               key={key}
@@ -188,6 +192,11 @@ export function PhoneDrawer(): React.ReactElement {
         )}
 
       </div>
+      <PhoneWorkspace currentCallId={ledger.data?.call_legs[0]?.call?.id}
+        number={dialed} canDial={ready} onDial={(number) => {
+          setDialed(number);
+          void phoneEngine.connect(number);
+        }} />
     </div>
   );
 }

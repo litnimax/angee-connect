@@ -32,15 +32,16 @@ ledger** and the **provider dispatch seams**. That is what `connect.base` owns.
 
 - Addon `connect.base`, Django label `connect` (an `apps.py` sets
   `label = "connect"`, mirroring `arp.base` → `arp`).
-- `depends_on = ["angee.iam", "angee.parties", "angee.messaging",
-  "angee.integrate", "angee.storage"]`.
+- Angee 3 distribution `connect-base`; native requirements and capability
+  metadata live in `addons/connect/base/pyproject.toml`. Its generated
+  `angee.addons` entry point is `connect.base`.
 - No vendor SDK, no vendor vocabulary (SIDs, TwiML, …) anywhere in this addon.
 
 ## Models
 
 ### `connect.Call` — one logical call
 
-`runtime = True`; `SqidMixin` (`call_`), `AuditMixin`, `ThreadedModelMixin`.
+`concrete=True`; `SqidMixin` (`call_`), `AuditMixin`, `ThreadedModelMixin`.
 
 Fields: `partner` (FK `parties.Party`, null), `caller` / `called` (raw numbers
 or URIs as first observed), `direction` (`StateField`:
@@ -59,7 +60,8 @@ manager):
 
 - `CallManager.record_leg_event(leg, error_data=None)` — called by provider
   addons after `CallLegManager.record_event`. Creates the call from the first
-  leg (deriving `direction`), attaches secondary legs to the parent leg's call
+  leg (deriving `direction`, corrected if the originator hint arrives later),
+  attaches secondary legs to the parent leg's call
   (marking `internal` when both sides resolve to voice users), keeps `status`
   from the newest leg and `duration` from the first leg, fixes up `called` on
   click-to-call parents from the child leg's real destination, accumulates
@@ -67,6 +69,9 @@ manager):
   applies error data, and posts the call-log chatter note once every leg is
   terminal. Elevated (`system_context`) and atomic; webhook callers preflight
   nothing — the webhook identity is a service principal.
+  Endpoint resolution includes domainless browser identities such as
+  `client:agent`; an agent-originated inbound transport leg is an outgoing
+  business call.
 - `Call.log_to_partner()` — posts the human-readable call note on the
   partner's chatter thread (missed incoming calls also notify dialed users who
   opted into `missed_calls_notify`). Summary registration mirrors the same
@@ -77,7 +82,7 @@ manager):
 
 ### `connect.CallLeg` — one provider leg of a call
 
-`runtime = True`; `SqidMixin` (`leg_`), `AuditMixin`.
+`concrete=True`; `SqidMixin` (`leg_`), `AuditMixin`.
 
 Fields: `call` (FK), `external_id` (provider leg id, unique per provider
 account), `parent_leg` (self-FK) + `parent_external_id`, `partner` (FK
@@ -109,19 +114,20 @@ Behavior:
 
 ### `connect.Recording` — call audio + analysis
 
-`runtime = True`; `SqidMixin` (`rec_`), `AuditMixin`.
+`concrete=True`; `SqidMixin` (`rec_`), `AuditMixin`.
 
 Fields: `call` (FK), `leg` (FK), `external_id`, `media_url` (provider URL) or
 `file` (FK `storage.File` for providers whose media needs API auth),
 `duration`, `started_at`, `status`, `source`, `transcript`, `summary`,
-`transcription_pending` / `transcription_error`.
+`transcription_pending` / `transcription_error`, `summary_pending` (explicit request).
 
 Behavior:
 
 - `RecordingManager.register(...)` — provider addons create recordings through
   the manager; when transcription is enabled the row is flagged
-  `transcription_pending` and drained by the `connect.transcribe_recordings`
-  beat task (never inline in the webhook request).
+  `transcription_pending` according to `ConnectSettings` and dispatched to
+  `connect.transcribe_recordings` after commit. The two-minute beat task recovers
+  missed dispatches; inference never runs inline in the webhook request.
 - `Recording.set_analysis(transcript, summary)` — syncs the durable copy up to
   the call; deleting a recording preserves the call's analysis.
 - Media access: the authenticated proxy view
@@ -130,31 +136,53 @@ Behavior:
   (`TelephonyBackend.media_auth`), and streams through the framework's
   SSRF-pinned `integrate.http.HttpClient`. Serving a stored `storage.File`
   is staged with the providers that need it.
-- Transcription/summary **implementations are a seam, not a v1 feature**:
-  `TranscriptionBackend` is an `ImplClassField` registry
-  (`CONNECT_TRANSCRIPTION_BACKEND_CLASSES`) with a `none` null impl. An OpenAI
-  Whisper impl composes the `agents` inference catalogue's credentials in a
-  follow-up addon; `connect.base` never stores an API key of its own.
+- The read-only `audio_url` projects that proxy URL into the registered recording
+  widget, which composes `PreviewPane` and storage's shared audio renderer.
+  The Recordings form shows pending/error fields and a **Make summary** action.
+  The list includes the summary, without a transcript column. In the form the
+  summary is the leading body field, followed by audio and processing status;
+  the full transcript appears at the bottom.
+  Participants with call-write access and administrators can request a summary;
+  direct recording writes remain admin-only. Native recording changes refresh
+  completed analysis. An explicit request overrides automatic switches and reuses
+  the existing transcript. Failures clear pending flags, preserve paid transcripts
+  and require an explicit retry.
+- Transcription/summary implementations contribute through the seam:
+  `TranscriptionBackend` is a row-less `ImplBase` registry whose
+  `registry_setting` is `CONNECT_TRANSCRIPTION_BACKEND_CLASSES`, with a `none`
+  null impl. Optional `connect.agents` composes the `agents` inference catalogue's
+  credentials; `connect.base` never stores an API key of its own.
+
+### `connect.ConnectSettings` — recording analysis policy
+
+One administrator-managed row, enforced by a unique constrained singleton field.
+`enable_transcription` and `enable_summary` default to true; `summary_prompt`
+defaults to `Summarize the call in speaker's language`. Connect > Connect Settings
+edits these fields through native FormView and the admin-only Hasura update
+allowlist. Switches control automatic processing of new recordings; summary
+generation obtains a transcript as its prerequisite even when transcript-only
+automation is disabled. Disabling both prevents automatic paid analysis. Manual
+**Make summary** remains available. Credentials and provider/model selection
+remain with the integration owner and stack settings.
 
 ### `connect.VoiceUser` — per-agent voice profile
 
-`runtime = True`; `SqidMixin` (`vus_`), `AuditMixin`. One-to-one with
+`concrete=True`; `SqidMixin` (`vus_`), `AuditMixin`. One-to-one with
 `iam` user (`user` FK, unique).
 
 Fields: `record_calls` (default True), `voicemail_enabled`,
 `voicemail_prompt` (template text), `missed_calls_notify`,
 `greeting_message`, `language` (BCP-47 TTS locale, default `en-US`), `voice`
 (provider TTS voice name), `active`, and `originate_backend` — an
-`ImplClassField(base_class=TelephonyBackend,
-registry_setting="CONNECT_TELEPHONY_BACKEND_CLASSES", default="none")` that
-selects which provider handles this user's click-to-call. `connect.base`
+`ImplClassField(base_class=TelephonyBackend, default="none")` that selects
+which provider handles this user's click-to-call. `TelephonyBackend` owns
+`registry_setting = "CONNECT_TELEPHONY_BACKEND_CLASSES"`. `connect.base`
 registers the `none` null backend so the registry is never empty; each
 provider addon contributes its key through a one-line `autoconfig.py`.
 
 Provider extension fields (extension numbers, SIP flags, domains, caller IDs)
 are **not** core fields: provider addons contribute them with
-`extends = "connect.VoiceUser"` same-row donors, exactly like
-`ChannelWebform` extends `messaging.Channel`. Cross-provider lookups
+`extends="connect.VoiceUser"` same-row donors. Cross-provider lookups
 (`get_by_extension`, `get_by_uri`) iterate the registered backends'
 declarations instead of a hardcoded field list.
 
@@ -224,3 +252,27 @@ control trio. Subscriptions: `changes(Call)`, `changes(CallLeg)`.
    REBAC read scoping (non-admin reader included).
 4. Web fragment: Calls / Recordings / Voice Users pages + menu (list/detail
    over the generated resources); softphone is provider-owned and deferred.
+
+## Phone workspace, human notes and favorite numbers
+
+`Call.notes` is editable human text, separate from `transcript` and `summary`.
+The calls resource accepts only `notes` updates; provider status, endpoints and
+analysis stay owned by their existing verbs. Participants can edit their calls.
+`analyze_call` queues recorded audio for an explicit retry; with analysis disabled
+it returns a configuration error. The periodic task leaves pending rows alone
+until a backend is selected, and never retries failed paid requests implicitly.
+
+`FavoriteNumber` is a personal named dialing shortcut (`name`, `number`), owned
+by its `AuditMixin.created_by` attribution. Only its creator can read, edit or
+delete it; raw CRUD accepts only its name and number. Numbers normalize through
+`parties.Handle`, retain numeric extensions, and are unique per creator.
+This is a quick-access book, independent of the shared parties contact directory.
+
+The embedded phone workspace composes native resource lists/forms for history
+and favorites. The active provider leg resolves to the permission-scoped call
+record; its notes can be edited during or after the call. Analysis is read-only.
+The complete Calls page exposes the same notes and explicit analysis action.
+
+Schema upgrades belong to the consuming stack: compose, author/review the native
+`connect` migration for `Call.notes` and `FavoriteNumber`, then provision and
+regenerate the web schema/documents. No migration history lives in this addon repo.

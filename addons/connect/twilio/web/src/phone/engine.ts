@@ -45,6 +45,8 @@ export interface PhoneState {
   message: string;
   /** Epoch ms the active call connected at; drives the UI timer. */
   startedAt: number | null;
+  /** Provider leg identity; the ledger query resolves the authorized call row. */
+  callSid: string;
 }
 
 export type FetchToken = () => Promise<PhoneToken>;
@@ -57,6 +59,7 @@ const INITIAL: PhoneState = {
   recordCalls: false,
   message: "",
   startedAt: null,
+  callSid: "",
 };
 
 /** One session-wide engine; the drawer UI is a subscriber, never the owner. */
@@ -112,6 +115,7 @@ class PhoneEngine {
     } catch (error) {
       // A token refusal is the server saying "no web phone for this user"
       // (no profile, no endpoint, no API key) — configuration, not a fault.
+      this.device?.destroy();
       this.device = null;
       this.patch({
         status: "unavailable",
@@ -151,8 +155,9 @@ class PhoneEngine {
 
   private adoptCall(call: Call): void {
     this.call = call;
+    this.patch({ callSid: call.parameters.CallSid ?? "" });
     call.on("accept", () =>
-      this.patch({ status: "active", muted: call.isMuted(), startedAt: Date.now() })
+      this.patch({ status: "active", muted: call.isMuted(), startedAt: Date.now(), callSid: call.parameters.CallSid ?? "" })
     );
     call.on("disconnect", () => this.dropCall());
     call.on("cancel", () => this.dropCall());
@@ -175,10 +180,18 @@ class PhoneEngine {
 
   async connect(to: string): Promise<void> {
     const destination = to.trim();
-    if (this.device === null || this.call !== null || destination === "") return;
-    this.patch({ status: "dialing", peer: destination });
-    const call = await this.device.connect({ params: { To: destination } });
-    this.adoptCall(call);
+    if (this.device === null || this.call !== null || this.state.status === "dialing" || destination === "") return;
+    this.patch({ status: "dialing", peer: destination, callSid: "", message: "" });
+    try {
+      const call = await this.device.connect({ params: { To: destination } });
+      this.adoptCall(call);
+    } catch (error) {
+      this.patch({
+        status: "error",
+        peer: "",
+        message: error instanceof Error ? error.message : "Could not start the call.",
+      });
+    }
   }
 
   accept(): void {

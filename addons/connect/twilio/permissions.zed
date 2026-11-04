@@ -1,7 +1,7 @@
 // Authorization schema for the Twilio provider addon.
 // @rebac_package: twilio
 // @rebac_package_version: 0.1.0
-// @rebac_schema_revision: 1
+// @rebac_schema_revision: 2
 
 // The account derives everything from its Integration parent (the
 // messaging/channel four-line pattern); every configuration row derives from
@@ -16,6 +16,7 @@ definition twilio/twilioaccount {
     permission read   = integration->read + admin->member
     permission write  = integration->write + admin->member
     permission delete = integration->write + admin->member
+    permission write__owner = integration->transfer
 }
 
 definition twilio/number {

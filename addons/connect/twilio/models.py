@@ -21,20 +21,25 @@ from __future__ import annotations
 from typing import Any
 from urllib.parse import urlencode
 
+from angee.base.fields.encrypted import EncryptedField
+from angee.base.fields.implementation import ImplClassField
+from angee.base.fields.state import StateField
+from angee.base.managers import AngeeManager
+from angee.base.models.audit import AuditMixin
+from angee.base.models.base import AngeeModel
+from angee.base.models.identity import SqidMixin
+from angee.base.querysets import AngeeQuerySet
+from angee.integrate.errors import IntegrationError
+from angee.integrate.models import Bridge, IntegrationManager
 from connect.base.backends import LegEvent
 from connect.base.models import CallMedium, CallStatus
 from connect.twilio.backend import TwilioAccountBackend
 from django.core.exceptions import ValidationError
 from django.db import models, transaction
 from django.urls import reverse
+from django_compose.models import Composable
 from rebac import system_context
 
-from angee.base.fields import EncryptedField, StateField
-from angee.base.impl import ImplClassField
-from angee.base.mixins import AuditMixin, SqidMixin
-from angee.base.models import AngeeManager, AngeeModel, AngeeQuerySet
-from angee.integrate.errors import IntegrationError
-from angee.integrate.models import Bridge
 from twilio.jwt.access_token import AccessToken
 from twilio.jwt.access_token.grants import VoiceGrant
 from twilio.twiml.voice_response import VoiceResponse
@@ -74,15 +79,7 @@ def _say(response: VoiceResponse, text: str, *, language: str = "en-US", voice: 
     response.say(text, language=language or "en-US", voice=voice or "Woman")
 
 
-class TwilioAccountQuerySet(AngeeQuerySet[Any]):
-    """REBAC-scoped Twilio account queryset."""
-
-
-class TwilioAccountManager(AngeeManager.from_queryset(TwilioAccountQuerySet)):  # type: ignore[misc]
-    """Account row-set API; the connect flow lives in ``connect.twilio.connect``."""
-
-
-class TwilioAccount(Bridge):
+class TwilioAccount(Bridge, inherits="integrate.Integration"):
     """One connected Twilio account: credentials, config, sync, and webhooks.
 
     An ``integrate.Integration`` child (credential / owner / lifecycle from the
@@ -90,14 +87,11 @@ class TwilioAccount(Bridge):
     All vendor API access flows through :attr:`backend`.
     """
 
-    runtime = True
-    extends = "integrate.Integration"
     integration_create_mode = "CONNECT"
     integration_kind_label = "Twilio Account"
 
     backend_class = ImplClassField(
         base_class=TwilioAccountBackend,
-        registry_setting="CONNECT_TWILIO_BACKEND_CLASSES",
         default="twilio",
         create_only=True,
     )
@@ -111,20 +105,19 @@ class TwilioAccount(Bridge):
     voice_app_external_id = models.CharField(max_length=64, blank=True, default="")
     """SID of the provisioned Voice SDK TwiML Application (outgoing web calls)."""
 
-    objects = TwilioAccountManager()
+    objects = IntegrationManager()
 
     class Meta:
         """Django model options for the Twilio account child model."""
 
         abstract = True
         rebac_resource_type = "twilio/twilioaccount"
-        rebac_id_attr = "sqid"
 
     @property
     def backend(self) -> TwilioAccountBackend:
         """Return this account's backend, bound to this row."""
 
-        backend_class = self.resolve_impl("backend_class")
+        backend_class = self.get_backend_class_impl()
         return backend_class(self)
 
     def credential_material(self) -> dict[str, Any]:
@@ -144,6 +137,32 @@ class TwilioAccount(Bridge):
         """Validate one inbound webhook request for this account."""
 
         return self.backend.verify_webhook(request)
+
+    def configure_voice(
+        self, *, webhook_base_url: str, api_key_sid: str = "", api_key_secret: str = ""
+    ) -> None:
+        """Update callback settings and optionally replace the encrypted SDK key."""
+
+        config = self.backend.normalize_config({**self.config, "webhook_base_url": webhook_base_url})
+        key_sid, key_secret = self.validate_api_key(api_key_sid, api_key_secret)
+        with transaction.atomic():
+            self.config = config
+            fields = ["config", "updated_at"]
+            if key_sid:
+                self.api_key_sid, self.api_key_secret = key_sid, key_secret
+                fields.extend(["api_key_sid", "api_key_secret"])
+            self.save(update_fields=fields)
+
+    @staticmethod
+    def validate_api_key(api_key_sid: str, api_key_secret: str) -> tuple[str, str]:
+        """Validate a Voice SDK signing key pair without confusing it with Auth Token."""
+
+        sid, secret = api_key_sid.strip(), api_key_secret.strip()
+        if bool(sid) != bool(secret):
+            raise ValidationError("A Twilio API key needs both its SID and its secret.")
+        if sid and (not sid.startswith("SK") or len(sid) != 34):
+            raise ValidationError("A Twilio API key SID must start with SK and contain 34 characters.")
+        return sid, secret
 
     def ensure_voice_application(self) -> str:
         """Provision the account's Voice SDK application; return its SID.
@@ -186,8 +205,10 @@ class TwilioAccount(Bridge):
         if not (self.api_key_sid and self.api_key_secret):
             raise ValidationError("Set the Twilio API key on the account to enable the web phone.")
         identity = voice_user.twilio_client_identity()
-        if not identity:
-            raise ValidationError("Enable the Twilio web phone (username and SIP domain) for this user first.")
+        if not voice_user.twilio_client_enabled or not identity:
+            raise ValidationError("Enable the Twilio web phone and set a username for this user first.")
+        if not self.voice_app_external_id:
+            raise ValidationError("Provision the Twilio voice application on the account first.")
         material = self.credential_material()
         token = AccessToken(
             material["username"],
@@ -229,13 +250,21 @@ class TwilioAccount(Bridge):
             calling_user = self._meta.apps.get_model("connect", "VoiceUser").objects.get_by_uri(caller)
             caller_id = calling_user.twilio_caller_id_value(self) if calling_user is not None else ""
             response = VoiceResponse()
-            dial = response.dial(caller_id=caller_id or None)
+            record = "record-from-answer-dual" if calling_user is not None and calling_user.record_calls else None
+            dial = response.dial(
+                caller_id=caller_id or None,
+                record=record,
+                recording_status_callback=self.backend.webhook_url(
+                    reverse("twilio_recording_status", kwargs={"account_sqid": self.sqid})
+                ) if record else None,
+                recording_status_callback_event="completed" if record else None,
+            )
             dial.number(
                 f"+{dialed.lstrip('+')}",
                 status_callback=self.backend.webhook_url(
                     reverse("twilio_status", kwargs={"account_sqid": self.sqid})
                 ),
-                status_callback_event="initiated answered completed",
+                status_callback_event="initiated ringing answered completed",
             )
             return str(response)
         response = VoiceResponse()
@@ -464,7 +493,7 @@ class TwilioAccount(Bridge):
         return str(response)
 
 
-class VoiceUserTwilio(models.Model):
+class VoiceUserTwilio(Composable, extends="connect.VoiceUser"):
     """Twilio endpoint facts contributed onto ``connect.VoiceUser``.
 
     A same-row donor: the core profile stays provider-neutral while this addon
@@ -474,7 +503,6 @@ class VoiceUserTwilio(models.Model):
     last — so no separate step table shadows them.
     """
 
-    extends = "connect.VoiceUser"
 
     twilio_account = models.ForeignKey(
         "twilio.TwilioAccount",
@@ -519,14 +547,16 @@ class VoiceUserTwilio(models.Model):
         """Require an endpoint identity once an endpoint is enabled."""
 
         super().clean()
-        if (self.twilio_sip_enabled or self.twilio_client_enabled) and not (
-            self.twilio_username and self.twilio_domain_id
-        ):
-            raise ValidationError(
-                "A Twilio username and SIP domain are required to enable the SIP or web phone."
-            )
+        if (self.twilio_sip_enabled or self.twilio_client_enabled) and not self.twilio_username:
+            raise ValidationError("A Twilio username is required to enable a phone endpoint.")
+        if self.twilio_sip_enabled and not self.twilio_domain_id:
+            raise ValidationError("A SIP domain is required to enable the SIP phone.")
         if self.twilio_username and not self.twilio_username.isalnum():
             raise ValidationError("The Twilio username must be alphanumeric.")
+        account = self.twilio_account_for_user()
+        for related in (self.twilio_domain, self.twilio_caller_id):
+            if related is not None and account is not None and related.account_id != account.pk:
+                raise ValidationError("The phone endpoint and caller ID must belong to the user's Twilio account.")
 
     def twilio_account_for_user(self) -> models.Model | None:
         """Return the account handling this user's calls (explicit, else sole)."""
@@ -539,29 +569,28 @@ class VoiceUserTwilio(models.Model):
         return accounts[0] if len(accounts) == 1 else None
 
     def twilio_client_identity(self) -> str:
-        """Return the web-client identity (``username@domain``)."""
+        """Return the client identity, retaining domain-qualified existing identities."""
 
         domain = self.twilio_domain
-        if not self.twilio_username or domain is None:
+        if not self.twilio_username:
             return ""
-        return f"{self.twilio_username}@{domain.domain_name}"
+        return f"{self.twilio_username}@{domain.domain_name}" if domain else self.twilio_username
 
     def twilio_sip_uri(self) -> str:
         """Return the SIP endpoint URI for this user's registered device."""
 
-        identity = self.twilio_client_identity()
-        return f"sip:{identity}" if identity else ""
+        if not self.twilio_username or self.twilio_domain is None:
+            return ""
+        return f"sip:{self.twilio_username}@{self.twilio_domain.domain_name}"
 
     def twilio_caller_id_value(self, account: models.Model) -> str:
         """Return the caller ID for calls this user places — never empty by accident.
 
-        The fallback chain: own extension → own verified caller ID → the
-        account default → the client identity. An empty caller ID would make
+        The fallback chain: own verified caller ID → account default → own
+        extension → client identity. An empty caller ID would make
         Twilio substitute an arbitrary number.
         """
 
-        if self.twilio_extension_number:
-            return str(self.twilio_extension_number)
         if self.twilio_caller_id_id is not None:
             return str(self.twilio_caller_id.number)
         with system_context(reason="connect.twilio.caller_id"):
@@ -572,6 +601,8 @@ class VoiceUserTwilio(models.Model):
             )
         if default is not None:
             return str(default.number)
+        if self.twilio_extension_number:
+            return str(self.twilio_extension_number)
         identity = self.twilio_client_identity()
         return f"client:{identity}" if identity else ""
 
@@ -741,10 +772,9 @@ class NumberManager(AngeeManager.from_queryset(NumberQuerySet)):  # type: ignore
         return landed
 
 
-class Number(SqidMixin, AuditMixin, AngeeModel):
+class Number(SqidMixin, AuditMixin, AngeeModel, concrete=True):
     """One inbound DID and its routing destination."""
 
-    runtime = True
     sqid_prefix = "twn_"
 
     class NumberDestination(models.TextChoices):
@@ -784,7 +814,6 @@ class Number(SqidMixin, AuditMixin, AngeeModel):
         abstract = True
         ordering = ("phone_number", "sqid")
         rebac_resource_type = "twilio/number"
-        rebac_id_attr = "sqid"
         constraints = (
             models.UniqueConstraint(fields=("account", "phone_number"), name="%(app_label)s_%(class)s_uniq_number"),
         )
@@ -837,10 +866,9 @@ class ExtensionManager(AngeeManager.from_queryset(ExtensionQuerySet)):  # type: 
     """Extension plan lookups."""
 
 
-class Extension(SqidMixin, AuditMixin, AngeeModel):
+class Extension(SqidMixin, AuditMixin, AngeeModel, concrete=True):
     """One internal extension mapped to a user or a call flow."""
 
-    runtime = True
     sqid_prefix = "twe_"
 
     class ExtensionDestination(models.TextChoices):
@@ -875,7 +903,6 @@ class Extension(SqidMixin, AuditMixin, AngeeModel):
         abstract = True
         ordering = ("number", "sqid")
         rebac_resource_type = "twilio/extension"
-        rebac_id_attr = "sqid"
         constraints = (
             models.UniqueConstraint(fields=("account", "number"), name="%(app_label)s_%(class)s_uniq_exten"),
         )
@@ -936,10 +963,9 @@ class CallflowManager(AngeeManager.from_queryset(CallflowQuerySet)):  # type: ig
     """Call-flow verbs."""
 
 
-class Callflow(SqidMixin, AuditMixin, AngeeModel):
+class Callflow(SqidMixin, AuditMixin, AngeeModel, concrete=True):
     """An IVR node: speak a prompt, gather a choice, ring users, or take voicemail."""
 
-    runtime = True
     sqid_prefix = "twf_"
 
     class CallflowGatherInput(models.TextChoices):
@@ -973,7 +999,6 @@ class Callflow(SqidMixin, AuditMixin, AngeeModel):
         abstract = True
         ordering = ("name", "sqid")
         rebac_resource_type = "twilio/callflow"
-        rebac_id_attr = "sqid"
 
     def __str__(self) -> str:
         """Return the flow name for Django displays."""
@@ -1079,10 +1104,9 @@ class Callflow(SqidMixin, AuditMixin, AngeeModel):
             return self.render(params, invalid_input=True)
 
 
-class CallflowChoice(SqidMixin, AngeeModel):
+class CallflowChoice(SqidMixin, AngeeModel, concrete=True):
     """One gather choice: digits or a spoken phrase routed to an extension."""
 
-    runtime = True
     sqid_prefix = "twc_"
 
     callflow = models.ForeignKey("twilio.Callflow", on_delete=models.CASCADE, related_name="choices")
@@ -1096,7 +1120,6 @@ class CallflowChoice(SqidMixin, AngeeModel):
         abstract = True
         ordering = ("digits", "sqid")
         rebac_resource_type = "twilio/callflowchoice"
-        rebac_id_attr = "sqid"
 
     def __str__(self) -> str:
         """Return the choice digits for Django displays."""
@@ -1165,10 +1188,9 @@ class OutgoingCallerIdManager(AngeeManager.from_queryset(OutgoingCallerIdQuerySe
         return landed
 
 
-class OutgoingCallerId(SqidMixin, AuditMixin, AngeeModel):
+class OutgoingCallerId(SqidMixin, AuditMixin, AngeeModel, concrete=True):
     """One outbound caller ID: a verified external number or an owned DID."""
 
-    runtime = True
     sqid_prefix = "twi_"
 
     class CallerIdKind(models.TextChoices):
@@ -1201,7 +1223,6 @@ class OutgoingCallerId(SqidMixin, AuditMixin, AngeeModel):
         abstract = True
         ordering = ("number", "sqid")
         rebac_resource_type = "twilio/outgoingcallerid"
-        rebac_id_attr = "sqid"
         constraints = (
             models.UniqueConstraint(fields=("account", "number"), name="%(app_label)s_%(class)s_uniq_callerid"),
             # The database is the authority on "one default per account"; the
@@ -1319,10 +1340,9 @@ class SipDomainManager(AngeeManager.from_queryset(SipDomainQuerySet)):  # type: 
         return landed
 
 
-class SipDomain(SqidMixin, AuditMixin, AngeeModel):
+class SipDomain(SqidMixin, AuditMixin, AngeeModel, concrete=True):
     """One Twilio SIP domain carrying registered devices and client identities."""
 
-    runtime = True
     sqid_prefix = "twd_"
 
     account = models.ForeignKey("twilio.TwilioAccount", on_delete=models.CASCADE, related_name="sip_domains")
@@ -1339,7 +1359,6 @@ class SipDomain(SqidMixin, AuditMixin, AngeeModel):
         abstract = True
         ordering = ("subdomain", "sqid")
         rebac_resource_type = "twilio/sipdomain"
-        rebac_id_attr = "sqid"
         constraints = (
             models.UniqueConstraint(fields=("account", "subdomain"), name="%(app_label)s_%(class)s_uniq_subdomain"),
         )

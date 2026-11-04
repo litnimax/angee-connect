@@ -1,6 +1,7 @@
 """Tests for the Twilio provider addon.
 
-Django-native (``manage.py test connect.twilio.tests``). The vendor API is
+Django TestCase tests run through the consuming stack's native pytest fixtures.
+The vendor API is
 substituted through the backend's declared ``client_class`` test seam — no
 network. Webhook flows drive the real URL surface with the Django test client;
 signature validation is exercised both ways.
@@ -12,11 +13,15 @@ from types import SimpleNamespace
 from typing import Any
 from unittest import mock
 
-from connect.twilio.backend import TwilioAccountBackend, TwilioMessagingBackend
-from connect.twilio.connect import create_twilio_account, create_twilio_messaging_channel
+from connect.twilio.backend import TwilioAccountBackend, TwilioMessagingBackend, TwilioTelephonyBackend
+from connect.twilio.connect import (
+    create_twilio_account,
+    create_twilio_messaging_channel,
+)
 from django.apps import apps
 from django.core.management import call_command
 from django.test import TestCase
+from django.utils import timezone
 from rebac import system_context
 
 
@@ -155,6 +160,22 @@ class ConnectFlowTests(TwilioTestCase):
         material = self.account.credential_material()
         self.assertEqual(material["username"], "AC" + "0" * 32)
         self.assertEqual(material["password"], "token-secret")
+
+    def test_account_is_visible_to_bridge_scheduler(self) -> None:
+        """The account retains Integration's concrete-kind and due-work scopes."""
+
+        now = timezone.now()
+        account_model = apps.get_model("twilio", "TwilioAccount")
+        with system_context(reason="twilio scheduler test"):
+            self.account.next_sync_at = now
+            self.account.save(update_fields=["next_sync_at", "updated_at"])
+            due = account_model._default_manager.of_concrete_type().due_for_enqueue(
+                timestamp=now, stale_before=now,
+            )
+            self.assertTrue(due.filter(pk=self.account.pk).exists())
+            self.account.next_sync_at = None
+            self.account.save(update_fields=["next_sync_at", "updated_at"])
+            self.assertFalse(due.filter(pk=self.account.pk).exists())
 
     def test_rejected_credentials_leave_no_rows(self) -> None:
         """A failed probe creates neither a credential nor an account."""
@@ -395,11 +416,58 @@ class SoftphoneTests(TwilioTestCase):
         """A keyed account mints a Voice JWT bound to the user's client identity."""
 
         self._keyed_account()
+        self.account.ensure_voice_application()
         agent = self._voice_user("agent-token")
         payload = self.account.client_token(agent)
         self.assertTrue(str(payload["token"]).startswith("eyJ"))
         self.assertEqual(payload["identity"], "agenttoken@agent-tokendom.sip.twilio.com")
         self.assertTrue(payload["record_calls"])
+
+    def test_browser_phone_without_sip_domain_and_explicit_caller_id(self) -> None:
+        """A browser-only user resolves and keeps the purchased caller ID with an extension."""
+
+        self._keyed_account()
+        self.account.ensure_voice_application()
+        with system_context(reason="twilio tests setup"):
+            caller_id = apps.get_model("twilio", "OutgoingCallerId").objects.create(
+                account=self.account, number="+12515721615", kind="owned_number", status="validated",
+            )
+            agent = apps.get_model("connect", "VoiceUser").objects.create(
+                user=_user("browseronly"), originate_backend="twilio", twilio_account=self.account,
+                twilio_username="browseronly", twilio_client_enabled=True,
+                twilio_caller_id=caller_id, twilio_extension_number="201",
+            )
+            agent.clean()
+        self.assertEqual(self.account.client_token(agent)["identity"], "browseronly")
+        self.assertEqual(TwilioTelephonyBackend.user_for_uri("client:browseronly"), agent)
+        self.assertEqual(agent.twilio_sip_uri(), "")
+        self.assertEqual(agent.twilio_caller_id_value(self.account), "+12515721615")
+        call = self.account.record_call_event({
+            "CallSid": "CAbrowseronly", "From": "client:browseronly", "To": "+3726410562",
+            "Direction": "inbound", "CallStatus": "ringing",
+        })
+        self.assertEqual(call.direction, call.CallDirection.OUTGOING)
+        self.assertEqual(call.caller_voice_user_id, agent.pk)
+        agent.twilio_sip_enabled = True
+        from django.core.exceptions import ValidationError
+        with self.assertRaises(ValidationError):
+            agent.clean()
+
+    def test_configure_voice_preserves_key_and_rejects_bad_settings(self) -> None:
+        """Blank replacement keys retain the encrypted pair; invalid settings never land."""
+
+        from django.core.exceptions import ValidationError
+
+        self._keyed_account()
+        with system_context(reason="twilio tests configure"):
+            self.account.configure_voice(webhook_base_url="https://new.example.test/")
+            self.account.refresh_from_db()
+        self.assertEqual(self.account.backend.config().webhook_base_url, "https://new.example.test")
+        self.assertEqual(str(self.account.api_key_secret), "signing-secret")
+        with self.assertRaisesMessage(ValidationError, "HTTPS origin"):
+            self.account.configure_voice(webhook_base_url="http://localhost:8210")
+        with self.assertRaises(ValidationError):
+            self.account.configure_voice(webhook_base_url="https://good.test", api_key_sid="token", api_key_secret="x")
 
     def test_client_token_requires_the_api_key(self) -> None:
         """Without an API key pair the token verb refuses with the config hint."""
@@ -434,6 +502,17 @@ class SoftphoneTests(TwilioTestCase):
         body = external.content.decode()
         self.assertIn("<Number", body)
         self.assertIn("+15558887777", body)
+        self.assertIn('record="record-from-answer-dual"', body)
+        self.assertIn('recordingStatusCallback=', body)
+        with system_context(reason="twilio tests disable recording"):
+            agent.record_calls = False
+            agent.save(update_fields=["record_calls"])
+        unrecorded = self.client.post(
+            f"/twilio/app/{self.account.sqid}",
+            {"CallSid": "CAapp3", "From": "client:agentapproute@agent-approutedom.sip.twilio.com", "To": "+15558887777"},
+        ).content.decode()
+        self.assertNotIn('record="', unrecorded)
+        self.assertNotIn('recordingStatusCallback=', unrecorded)
 
 
 class MessagingTests(TwilioTestCase):
@@ -463,8 +542,8 @@ class MessagingTests(TwilioTestCase):
             self.assertEqual(message.thread.metadata.get("peer"), "+15551234567")
             self.assertEqual(str(message.platform), "phone")
 
-    def test_deliver_through_the_pipeline_records_sent(self) -> None:
-        """The real delivery owner lands ``sent`` — the claim id is never rewritten."""
+    def test_delivery_settles_identity_and_scopes_status_callbacks(self) -> None:
+        """Messaging settles the provider SID once; callbacks respect the account."""
 
         from angee.messaging.delivery import run_message_delivery
 
@@ -501,6 +580,29 @@ class MessagingTests(TwilioTestCase):
         with system_context(reason="twilio tests read"):
             outbound.refresh_from_db()
         self.assertEqual(str(outbound.status), "sent")
-        # The Angee-owned claim id survives; the vendor SID lands in metadata.
-        self.assertEqual(outbound.external_id, "angee-out-1")
-        self.assertTrue(str(outbound.metadata.get("twilio_sid", "")).startswith("SM"))
+        self.assertEqual(outbound.external_id, "SM00000000000000000000000000000001")
+        retry = run_message_delivery(outbound._meta.label_lower, outbound.pk, "angee-out-1")
+        self.assertTrue(retry["skipped"])
+        self.assertEqual(len(FakeClient.created), 1)
+
+        other_account = create_twilio_account(
+            self.admin,
+            name="Other",
+            account_sid="AC" + "1" * 32,
+            auth_token="other-secret",
+        )
+        with system_context(reason="twilio tests setup"):
+            other_account.config = {**other_account.config, "verify_requests": False}
+            other_account.save(update_fields=["config", "updated_at"])
+        status = {"MessageSid": outbound.external_id, "MessageStatus": "undelivered"}
+        response = self.client.post(f"/twilio/sms-status/{other_account.sqid}", status)
+        self.assertEqual(response.status_code, 204)
+        with system_context(reason="twilio tests read"):
+            outbound.refresh_from_db()
+        self.assertEqual(str(outbound.status), "sent")
+
+        response = self.client.post(f"/twilio/sms-status/{self.account.sqid}", status)
+        self.assertEqual(response.status_code, 204)
+        with system_context(reason="twilio tests read"):
+            outbound.refresh_from_db()
+        self.assertEqual(str(outbound.status), "failed")

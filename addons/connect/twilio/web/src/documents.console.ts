@@ -1,5 +1,13 @@
 import { graphql } from "@angee/gql/console";
 
+export const PhoneCallDocument = graphql(`
+  query PhoneCall($externalId: String!) {
+    call_legs(where: { external_id: { _eq: $externalId } }, limit: 1) {
+      call { id }
+    }
+  }
+`);
+
 // Account connection is the one authored typed-args verb this fragment fires
 // itself: `connect_twilio_account` verifies the credentials against Twilio
 // before persisting and returns the created account node (no in-band
@@ -43,6 +51,16 @@ export const TwilioClientTokenDocument = graphql(`
       identity
       edge
       record_calls
+    }
+  }
+`);
+
+export const ConfigureTwilioVoiceDocument = graphql(`
+  mutation ConfigureTwilioVoice($id: ID!, $webhookBaseUrl: String!, $apiKeySid: String!, $apiKeySecret: String!) {
+    configure_twilio_voice(id: $id, webhook_base_url: $webhookBaseUrl, api_key_sid: $apiKeySid, api_key_secret: $apiKeySecret) {
+      ok
+      message
+      validation_errors
     }
   }
 `);

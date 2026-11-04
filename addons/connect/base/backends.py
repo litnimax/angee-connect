@@ -23,9 +23,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ClassVar
 
+from angee.base.implementations import ImplBase
 from django.core.exceptions import ValidationError
-
-from angee.base.impl import ImplBase
 
 if TYPE_CHECKING:
     from django.db import models
@@ -68,6 +67,7 @@ class TelephonyBackend(ImplBase):
     the ledger uses while resolving webhook events.
     """
 
+    registry_setting = "CONNECT_TELEPHONY_BACKEND_CLASSES"
     category = "telephony"
     label = "Telephony"
     icon = "phone"
@@ -173,11 +173,12 @@ class TranscriptionBackend(ImplBase):
     The deployment selects one key through the ``CONNECT_TRANSCRIPTION_BACKEND``
     setting; implementations register under
     ``CONNECT_TRANSCRIPTION_BACKEND_CLASSES``. ``connect.base`` ships only the
-    ``none`` null object — a real implementation (OpenAI Whisper over the
-    ``agents`` inference credentials) is a follow-up addon, so this addon never
+    ``none`` null object; ``connect.agents`` supplies audio/summary processing
+    through the existing inference catalogue, so this addon never
     stores an inference API key of its own.
     """
 
+    registry_setting = "CONNECT_TRANSCRIPTION_BACKEND_CLASSES"
     category = "transcription"
     label = "Transcription"
     icon = "captions"

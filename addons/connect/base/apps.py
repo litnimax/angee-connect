@@ -11,3 +11,4 @@ class ConnectConfig(AppConfig):
     default = True
     name = "connect.base"
     label = "connect"
+    compose_urls = "connect.base.urls"

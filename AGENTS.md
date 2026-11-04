@@ -3,26 +3,32 @@
 This repository is **a set of Angee addons** (`addons/connect/*`), their
 functional specs (`specs/`) and cross-addon suites (`tests/`). It is **not** a
 stack root and not a Django project: there is no `angee.yaml`, `settings.yaml`,
-`manage.py`, `pyproject.toml` or JS workspace here, and none should be added.
+`manage.py`, root `pyproject.toml` or JS workspace here, and none should be added.
+Each addon owns its own `pyproject.toml`.
 
 ## How it is consumed
 
 A stack declares this repository as a git source and materialises it as a
 workspace slot (for example `workspaces/src/angee-connect`). The stack's own
-`settings.yaml` lists `<slot>/addons` in `ANGEE_ADDON_DIRS` and enables the
-`connect.*` addons it wants in `INSTALLED_APPS`; its `pnpm-workspace.yaml` globs
-`<slot>/addons/connect/*/web`. Composition, dependencies, migrations, schema and
-codegen are all run from that stack root, never from here.
+Python environment installs the individual addon distributions from
+`<slot>/addons/connect/<name>`; its `settings.yaml` enables the `connect.*`
+roots it wants in `INSTALLED_APPS`. Native distribution requirements and
+`angee.addons` entry points own discovery and activation. Its
+`pnpm-workspace.yaml` globs `<slot>/addons/connect/*/web`. Composition,
+dependencies, migrations, schema and codegen all run from that stack root,
+never from here.
 
 ## Rules
 
 - Do not run `angee init`, `pnpm install` or `uv sync` inside this checkout.
-- Each addon declares its facts in its own `addon.toml`; the composer derives
-  the rest. Keep implementation with its owner and follow the framework
+- Each addon is an Angee 3 distribution: `pyproject.toml` owns native package
+  metadata and dependencies, `[tool.angee.<capability>]` owns capability facts,
+  and Hatch generates its `angee.addons` entry point. Keep implementation with
+  its owner and follow the framework
   constitution in the `angee` checkout's `AGENTS.md`.
-- Run tests from the owning stack root, for example
-  `uv run pytest workspaces/src/angee-connect -q`, with the stack's database
-  configured.
+- Run tests from the owning stack root with its database configured. Use the
+  native Angee pytest fixtures and importlib namespace collection; the full
+  invocation is in README's Developing section.
 - Web packages under `addons/connect/*/web` extend
   `addons/connect/tsconfig.base.json`, which resolves `@angee/gql/*` against the
   consuming stack's `runtime/gql` (five levels above that file when this repo is

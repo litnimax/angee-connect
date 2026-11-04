@@ -5,14 +5,14 @@ from __future__ import annotations
 import logging
 from typing import Any
 
+from angee.base.implementations import resolve_impl_class
+from angee.jobs.locks import LockKey, task_lock
 from celery import shared_task
 from connect.base.backends import TranscriptionBackend
 from django.apps import apps
 from django.conf import settings
+from django.core.exceptions import ValidationError
 from rebac import system_context
-
-from angee.base.impl import resolve_impl_class
-from angee.jobs.locks import LockKey, task_lock
 
 logger = logging.getLogger(__name__)
 
@@ -32,8 +32,10 @@ def transcribe_recordings(**kwargs: Any) -> int:
 
     del kwargs
     backend_key = str(getattr(settings, "CONNECT_TRANSCRIPTION_BACKEND", "none"))
+    if backend_key == "none":
+        return 0
     backend_class = resolve_impl_class(
-        "CONNECT_TRANSCRIPTION_BACKEND_CLASSES", backend_key, TranscriptionBackend
+        TranscriptionBackend, backend_key
     )
     backend = backend_class()
     recording_model = apps.get_model("connect", "Recording")
@@ -50,8 +52,9 @@ def transcribe_recordings(**kwargs: Any) -> int:
                 transcript, summary = backend.transcribe(recording)
             except Exception as error:  # noqa: BLE001 — one failure must not block the batch.
                 logger.warning("Transcription failed for recording %s: %s", recording.pk, error)
+                message = " ".join(error.messages) if isinstance(error, ValidationError) else "Analysis failed. Check the inference provider and retry."
                 with system_context(reason="connect.transcribe_recordings"):
-                    recording.set_analysis("", "", error=str(error)[:512])
+                    recording.set_analysis(recording.transcript, recording.summary, error=message[:512])
                 continue
             with system_context(reason="connect.transcribe_recordings"):
                 recording.set_analysis(transcript, summary)

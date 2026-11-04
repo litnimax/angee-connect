@@ -1,7 +1,25 @@
 // Authorization schema for the Connect base addon.
 // @rebac_package: connect
 // @rebac_package_version: 0.1.0
-// @rebac_schema_revision: 1
+// @rebac_schema_revision: 4
+
+definition connect/settings {
+    relation admin: angee/role // rebac:const=admin
+
+    permission create = admin->member
+    permission read = admin->member
+    permission write = admin->member
+    permission delete = admin->member
+}
+
+definition connect/favoritenumber {
+    relation creator: auth/user // rebac:field=created_by
+
+    permission create = authenticated
+    permission read = creator
+    permission write = creator
+    permission delete = creator
+}
 
 // The ledger's whole visibility story is participation: assembly writes a
 // direct `participant` tuple for every user that placed, answered, or was
@@ -13,12 +31,12 @@
 // surfaces expose no raw insert.
 
 definition connect/voiceuser {
-    relation owner: auth/user  // rebac:field=user
+    relation user: auth/user  // rebac:field=user
     relation admin: angee/role // rebac:const=admin
 
     permission create = admin->member
-    permission read   = owner + admin->member
-    permission write  = owner + admin->member
+    permission read   = user + admin->member
+    permission write  = user + admin->member
     permission delete = admin->member
 }
 
@@ -48,6 +66,7 @@ definition connect/recording {
 
     permission create = admin->member
     permission read   = call->read + admin->member
+    permission summarize = call->write + admin->member
     permission write  = admin->member
     permission delete = admin->member
 }

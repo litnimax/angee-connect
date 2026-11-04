@@ -25,7 +25,7 @@ export function VoiceUsersPage(): React.ReactElement {
       </List>
       <Form resource={VOICE_USER_MODEL}>
         <Group label={t("form.profile")} columns={2}>
-          <Field name="user" readOnly />
+          <Field name="user" createOnly />
           <Field name="active" />
           <Field name="originate_backend" />
           <Field name="record_calls" />

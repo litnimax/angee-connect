@@ -14,7 +14,12 @@ from typing import Any
 from connect.twilio.identity import parsed_message_from_sms, strip_channel_prefix
 from django.apps import apps
 from django.db import transaction
-from django.http import HttpRequest, HttpResponse, HttpResponseForbidden, HttpResponseNotFound
+from django.http import (
+    HttpRequest,
+    HttpResponse,
+    HttpResponseForbidden,
+    HttpResponseNotFound,
+)
 from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_POST
 from rebac import system_context
@@ -236,13 +241,13 @@ def sms_status(request: HttpRequest, account_sqid: str) -> HttpResponse:
         vendor_sid = str(request.POST.get("MessageSid", "") or "")
         wire_status = str(request.POST.get("MessageStatus", request.POST.get("SmsStatus", "")) or "")
         if vendor_sid and wire_status in ("failed", "undelivered"):
-            # The backend stamped the vendor SID into metadata at delivery;
+            # Messaging settled the provider SID under its delivery claim;
             # scoping to the verified account's credential keeps one account's
             # webhook from touching another account's (or vendor's) messages.
             message_model = apps.get_model("messaging", "Message")
             message = (
                 message_model._base_manager.filter(
-                    metadata__twilio_sid=vendor_sid,
+                    external_id=vendor_sid,
                     channel__credential_id=account.credential_id,
                 )
                 .order_by("pk")

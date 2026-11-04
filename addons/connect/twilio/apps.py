@@ -11,6 +11,7 @@ class TwilioConfig(AppConfig):
     default = True
     name = "connect.twilio"
     label = "twilio"
+    compose_urls = "connect.twilio.urls"
 
     def ready(self) -> None:
         """Wire the addon-owned derived-column receivers."""

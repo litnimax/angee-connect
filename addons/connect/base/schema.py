@@ -1,8 +1,8 @@
 """GraphQL schema contributions for the Connect base addon.
 
-The ledger surfaces are read-only lists: calls, legs, and recordings are
+The transport facts are read-only: calls, legs, and recordings are
 written exclusively by the provider webhook verbs, so there is no raw insert
-that could bypass assembly. Voice users are managed rows (REBAC gates create
+that could bypass assembly. Only human call notes accept raw updates. Voice users are managed rows (REBAC gates create
 on the const admin). The write path callers get is the authored verbs —
 ``originateCall`` and ``redial`` — which dispatch to the user's selected
 telephony backend. Live console updates ride the standard ``changes`` feeds.
@@ -14,23 +14,56 @@ from typing import Any, cast
 
 import strawberry
 import strawberry_django
-from django.apps import apps
-from strawberry import auto
-
-from angee.graphql.actions import ActionResult, action_guard, authorized_action_target
-from angee.graphql.data import hasura_model_resource
+from angee.graphql.actions import (
+    ActionResult,
+    action_guard,
+    authorized_action_target,
+    session_user,
+)
+from angee.graphql.data.hasura import hasura_model_resource
 from angee.graphql.node import AngeeNode
 from angee.graphql.relations import actor_scoped_to_one
 from angee.graphql.subscriptions import changes
-from angee.iam.permissions import session_user
 from angee.iam.schema import UserType
 from angee.integrate.errors import IntegrationError
 from angee.parties.schema import PartyType
+from django.apps import apps
+from strawberry import auto
 
 Call = apps.get_model("connect", "Call")
 CallLeg = apps.get_model("connect", "CallLeg")
 Recording = apps.get_model("connect", "Recording")
 VoiceUser = apps.get_model("connect", "VoiceUser")
+FavoriteNumber = apps.get_model("connect", "FavoriteNumber")
+ConnectSettings = apps.get_model("connect", "ConnectSettings")
+
+
+@strawberry_django.type(ConnectSettings)
+class ConnectSettingsType(AngeeNode):
+    """Administrator-managed automatic analysis preferences."""
+
+    enable_transcription: auto
+    enable_summary: auto
+    summary_prompt: auto
+
+
+@strawberry.type
+class ConnectSettingsQuery:
+    @strawberry.field
+    def current_connect_settings(self, info: strawberry.Info) -> ConnectSettingsType | None:
+        user = session_user(info)
+        policy = ConnectSettings.current()
+        return ConnectSettings.objects.with_actor(user).filter(pk=policy.pk).first()
+
+
+@strawberry_django.type(FavoriteNumber)
+class FavoriteNumberType(AngeeNode):
+    """A personal named phone shortcut."""
+
+    name: auto
+    number: auto
+    created_at: auto
+    updated_at: auto
 
 
 @strawberry_django.type(VoiceUser)
@@ -66,6 +99,7 @@ class CallType(AngeeNode):
     voicemail_duration: auto
     transcript: auto
     summary: auto
+    notes: auto
     has_error: auto
     error_code: auto
     error_message: auto
@@ -124,6 +158,10 @@ class RecordingType(AngeeNode):
 
     call: CallType | None = actor_scoped_to_one("call")
 
+    @strawberry_django.field(only=["media_url", "sqid"])
+    def audio_url(self) -> str:
+        return cast(Any, self).audio_url
+
 
 _CALL_RESOURCE = hasura_model_resource(
     CallType,
@@ -134,7 +172,7 @@ _CALL_RESOURCE = hasura_model_resource(
     aggregatable=["id", "duration"],
     groupable=["direction", "medium", "status"],
     insert=False,
-    update=False,
+    updatable=["notes"],
     delete=False,
     id_column="sqid",
 )
@@ -181,6 +219,25 @@ class ConnectActionMutation:
     """Authored telephony verbs dispatching to the user's selected provider."""
 
     @strawberry.mutation
+    @action_guard("Could not queue the recording summary.")
+    def make_summary(self, info: strawberry.Info, id: strawberry.ID) -> ActionResult:
+        """Queue a summary for an authorized recording participant or admin."""
+        recording = authorized_action_target(info, Recording, id, "summarize")
+        recording.request_analysis()
+        return ActionResult(ok=True, message="Summary queued.")
+
+    @strawberry.mutation
+    @action_guard("Could not queue call analysis.")
+    def analyze_call(self, info: strawberry.Info, id: strawberry.ID) -> ActionResult:
+        """Explicitly queue/retry analysis for a participant's recorded call."""
+        call = authorized_action_target(info, Call, id, "write")
+        count = call.request_analysis()
+        return ActionResult(
+            ok=bool(count),
+            message="Analysis queued." if count else "No recording is available yet.",
+        )
+
+    @strawberry.mutation
     @action_guard("Could not place the call.", errors=(IntegrationError,))
     def originate_call(self, info: strawberry.Info, number: str, whatsapp: bool = False) -> ActionResult:
         """Click-to-call ``number`` as the session user's voice profile.
@@ -210,14 +267,38 @@ class ConnectActionMutation:
         return ActionResult(ok=True, message="Calling…")
 
 
-_RESOURCES = (_CALL_RESOURCE, _CALL_LEG_RESOURCE, _RECORDING_RESOURCE, _VOICE_USER_RESOURCE)
+_FAVORITE_RESOURCE = hasura_model_resource(
+    FavoriteNumberType,
+    model=FavoriteNumber,
+    name="favorite_numbers",
+    filterable=["id", "name", "number"],
+    sortable=["name", "created_at"],
+    aggregatable=["id"],
+    writable=["name", "number"],
+    id_column="sqid",
+)
 
-_NODES = (CallType, CallLegType, RecordingType, VoiceUserType)
+_SETTINGS_RESOURCE = hasura_model_resource(
+    ConnectSettingsType,
+    model=ConnectSettings,
+    name="connect_settings",
+    filterable=["id"],
+    sortable=["id"],
+    aggregatable=["id"],
+    insert=False,
+    updatable=["enable_transcription", "enable_summary", "summary_prompt"],
+    delete=False,
+    id_column="sqid",
+)
+
+_RESOURCES = (_CALL_RESOURCE, _CALL_LEG_RESOURCE, _RECORDING_RESOURCE, _VOICE_USER_RESOURCE, _FAVORITE_RESOURCE, _SETTINGS_RESOURCE)
+
+_NODES = (CallType, CallLegType, RecordingType, VoiceUserType, FavoriteNumberType, ConnectSettingsType)
 
 
 schemas = {
     "console": {
-        "query": [resource.query for resource in _RESOURCES],
+        "query": [*[resource.query for resource in _RESOURCES], ConnectSettingsQuery],
         "mutation": [
             *[resource.mutation for resource in _RESOURCES],
             ConnectActionMutation,
@@ -225,6 +306,7 @@ schemas = {
         "subscription": [
             changes(Call, field="callChanged"),
             changes(CallLeg, field="callLegChanged"),
+            changes(Recording, field="recordingChanged"),
         ],
         "types": [
             *_NODES,

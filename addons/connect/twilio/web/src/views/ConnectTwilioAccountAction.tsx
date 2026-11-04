@@ -20,7 +20,7 @@ const NO_CONTEXT: ActionFormContext = { record: null, selectedIds: [] };
 
 /**
  * "Connect account" — the authored typed-args entry to `twilio.TwilioAccount`,
- * contributed to the accounts list's resource-view actions slot (the resource
+ * contributed to the accounts list's utilities container (the resource
  * is insert-disabled; this verb is the only door). The dialog composes the
  * shared owners only — `ActionFormDialog` for collection and
  * `useAuthoredResourceMutation` for the `connect_twilio_account` verb. The

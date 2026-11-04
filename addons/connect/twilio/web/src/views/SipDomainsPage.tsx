@@ -13,7 +13,7 @@ const SIP_DOMAIN_MODEL = "twilio.SipDomain";
 export function SipDomainsPage(): React.ReactElement {
   const t = useTwilioT();
   return (
-    <ResourceList resource={SIP_DOMAIN_MODEL} placement="inline" routed>
+    <ResourceList resource={SIP_DOMAIN_MODEL} placement="inline" routed hideCreate>
       <List resource={SIP_DOMAIN_MODEL}>
         <Column field="subdomain" header={t("col.subdomain")} />
         <Column field="friendly_name" header={t("col.friendlyName")} />
